@@ -182,6 +182,16 @@ async def render_aligned_narration(
         aligned_wav = os.path.join(tts_dir, f"aligned_{i:02d}.wav")
         await _synthesize_one(seg["text"], voice, rate_pct, raw_mp3)
         raw_dur = probe_audio_duration(raw_mp3)
+
+        # 若超出画面窗口超过 5%，优先通过 TTS 原生语速重配（比后期音频拉伸更自然）
+        if raw_dur > slot_dur * 1.05:
+            base_speed = max(0.7, 1.0 + rate_pct / 100.0)
+            needed_speed = base_speed * (raw_dur / max(slot_dur, 0.35)) * 1.02
+            native_rate = min(45, max(rate_pct + 5, int(round((needed_speed - 1.0) * 100))))
+            if native_rate > rate_pct:
+                await _synthesize_one(seg["text"], voice, native_rate, raw_mp3)
+                raw_dur = probe_audio_duration(raw_mp3)
+
         actual_dur, trimmed = _adjust_audio_to_slot(raw_mp3, aligned_wav, raw_dur, slot_dur)
 
         if trimmed:
@@ -251,20 +261,24 @@ def compose_final_video(
     bgm_volume: float = 0.18,
     burn_subtitles: bool = True,
     video_height: int = 1280,
+    video_codec: str = "h264",
 ) -> None:
-    """将画面、解说音频、压低后的原声及可选烧录字幕合成为最终成片。"""
+    """将画面、解说音频、自动闪避混音后的原声及可选烧录字幕合成为最终成片。"""
     job_dir = os.path.dirname(os.path.abspath(srt_path))
     srt_name = os.path.basename(srt_path)
 
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", video_path, "-i", narration_mp3]
 
-    # 音频混合逻辑
+    # 音频混合逻辑：使用 sidechaincompress 自动闪避，说话时原声自动压低，停顿时自然回升
     if has_audio and bgm_volume > 0.01:
-        # 保留并压低原声，与人声解说平滑混音，同时严格锁定总时长
+        idle_vol = min(1.0, max(bgm_volume * 1.45, bgm_volume))
         audio_filter = (
-            f"[0:a]volume={bgm_volume:.2f}[bgm];"
-            f"[1:a]volume=1.05[vo];"
-            f"[bgm][vo]amix=inputs=2:duration=first:normalize=0,"
+            f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+            f"volume={idle_vol:.2f}[bgm_base];"
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+            f"volume=1.05,asplit=2[vo_sc][vo_mix];"
+            f"[bgm_base][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=80:release=400[bgm_ducked];"
+            f"[bgm_ducked][vo_mix]amix=inputs=2:duration=first:normalize=0,"
             f"apad,atrim=0:{clip_duration:.3f}[finala]"
         )
     else:
@@ -293,11 +307,17 @@ def compose_final_video(
             out_mp4,
         ])
     else:
+        # 非 H.264 源视频（如 HEVC）在关字幕时也转码为 H.264，保证浏览器兼容播放
+        v_codec_args = (
+            ["-c:v", "copy"]
+            if video_codec == "h264"
+            else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+        )
         cmd.extend([
             "-filter_complex", audio_filter,
             "-map", "0:v",
             "-map", "[finala]",
-            "-c:v", "copy",
+            *v_codec_args,
             "-c:a", "aac",
             "-b:a", "192k",
             "-t", f"{clip_duration:.3f}",

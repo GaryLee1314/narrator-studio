@@ -67,15 +67,15 @@ def _get_style_prompt(style_id: str, custom_prompt: str) -> str:
     return STYLE_CATALOG[0]["prompt"]
 
 
-def _normalize_segments(raw_segments: list[dict], duration: float) -> list[dict]:
-    """校验并修正模型返回的时间轴片段，保证严格落在 [0, duration] 且不重叠。"""
+def _normalize_segments(raw_segments: list[dict], win_start: float, win_end: float) -> list[dict]:
+    """校验并修正模型返回的时间轴片段，保证严格落在 [win_start, win_end] 且不重叠。"""
     cleaned = []
     for item in raw_segments:
         txt = str(item.get("text", "")).strip()
         if not txt:
             continue
-        st = max(0.0, min(float(item.get("start", 0.0)), max(0.0, duration - 0.5)))
-        ed = max(st + 0.5, min(float(item.get("end", duration)), duration))
+        st = max(win_start, min(float(item.get("start", win_start)), max(win_start, win_end - 0.5)))
+        ed = max(st + 0.5, min(float(item.get("end", win_end)), win_end))
         cleaned.append({"start": round(st, 2), "end": round(ed, 2), "text": txt})
 
     if not cleaned:
@@ -88,52 +88,55 @@ def _normalize_segments(raw_segments: list[dict], duration: float) -> list[dict]
             mid_end = max(cleaned[i]["start"] + 0.5, cleaned[i + 1]["start"] - 0.12)
             cleaned[i]["end"] = round(mid_end, 2)
             if cleaned[i + 1]["start"] < cleaned[i]["end"] + 0.1:
-                cleaned[i + 1]["start"] = round(min(duration - 0.4, cleaned[i]["end"] + 0.12), 2)
+                cleaned[i + 1]["start"] = round(min(win_end - 0.4, cleaned[i]["end"] + 0.12), 2)
                 cleaned[i + 1]["end"] = round(max(cleaned[i + 1]["start"] + 0.4, cleaned[i + 1]["end"]), 2)
     return cleaned
 
 
-def generate_storyboard(
-    frames: list[dict],
-    duration: float,
-    style_id: str = "general",
-    custom_prompt: str = "",
-    is_static: bool = False,
-    api_key: str = "",
-    model: str = "gemini-2.5-flash",
+def _request_gemini_chunk(
+    frames_chunk: list[dict],
+    win_start: float,
+    win_end: float,
+    total_duration: float,
+    role_prompt: str,
+    is_static: bool,
+    key: str,
+    model: str,
+    prev_tail: str = "",
 ) -> dict:
-    """将时间轴关键帧发送给 Gemini，生成严格按时间对齐的 JSON 分镜脚本。"""
-    key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
-    if not key:
-        raise ValueError("缺少 GEMINI_API_KEY，请在环境变量或界面设置中填写 API Key")
-
-    role_prompt = _get_style_prompt(style_id, custom_prompt)
-    ideal_count = max(2, min(14, int(round(duration / 4.2))))
-    total_chars = max(16, int(round(duration * 3.8)))
+    """针对单个时间窗口向 Gemini 请求结构化分镜脚本。"""
+    span = max(1.0, win_end - win_start)
+    ideal_count = max(2, min(12, int(round(span / 4.5))))
+    total_chars = max(14, int(round(span * 3.3)))
 
     static_hint = (
         "注意：检测到该视频画面变化很小（偏静态/微动），请重点描写主体神态、服装造型、构图光影或意境氛围，不要强行虚构不存在的剧烈动作。"
         if is_static
         else "请严格按照各时间点画面里真实出现的对象与动作来写，禁止凭空编造画面里没有的人物或道具。"
     )
+    continuity_hint = (
+        f"\n- 上一段结尾台词（请自然承接，不要重复开场白）：{prev_tail}"
+        if prev_tail
+        else ""
+    )
 
-    frame_timeline = "、".join(f"{f['time']:.1f}s" for f in frames)
+    frame_timeline = "、".join(f"{f['time']:.1f}s" for f in frames_chunk)
     instruction = f"""{role_prompt}
 
-【视频信息】
-- 视频总时长：{duration:.2f} 秒
-- 附带关键帧时间点（共 {len(frames)} 张，按时间先后排列）：{frame_timeline}
-- 画面观察要求：{static_hint}
+【视频窗口信息】
+- 全片总时长：{total_duration:.2f} 秒；当前需要解说的时间区间：{win_start:.2f}s 到 {win_end:.2f}s（时长 {span:.2f} 秒）
+- 附带关键帧时间点（共 {len(frames_chunk)} 张，按时间先后排列）：{frame_timeline}
+- 画面观察要求：{static_hint}{continuity_hint}
 
 【严格时间轴与字数约束】
-1. 请将整段 {duration:.2f} 秒的视频拆分成约 {ideal_count} 段连续的分镜解说（片段之间可以留 0.1-0.3 秒自然停顿）。
-2. 每段必须给出精确的 start（秒）和 end（秒），且 0 <= start < end <= {duration:.2f}，时间顺序递增不重叠。
-3. **极其重要——配音语速限制**：中文正常配音约为每秒 3.8~4.2 个字。每段的 text 字数必须严格控制在 `(end - start) * 3.8` 个汉字以内！全片总字数约 {total_chars} 字左右。宁可精炼留白，也绝不能超长。
-4. text 中只写纯粹的口播解说词，不要带序号、不要带引号、不要出现“根据截图”“这段视频显示”等元话语。
+1. 请将当前 {win_start:.2f}s - {win_end:.2f}s 区间拆分成约 {ideal_count} 段连续的分镜解说（片段间留 0.15-0.3 秒停顿）。
+2. 每段必须给出精确的 start（秒）和 end（秒），且 {win_start:.2f} <= start < end <= {win_end:.2f}，时间递增不重叠。
+3. **极其重要——防超长字数上限**：为保证配音不抢拍、不加速，每秒最多按 3.3 个字计算！每句 text（含标点）必须控制在 `(end - start) * 3.3` 字以内，本区间总字数不超过 {total_chars} 字。短小精炼，宁少勿多。
+4. text 中只写纯粹的口播解说词，不要序号、不要引号、不要“根据截图”等元话语。
 5. title 为 15 字以内的片名，summary 为 30 字以内的画面内容概括。"""
 
     parts = [{"text": instruction}]
-    for f in frames:
+    for f in frames_chunk:
         parts.append({"text": f"[时间点 {f['time']:.1f}s 画面]"})
         with open(f["path"], "rb") as fp:
             b64 = base64.b64encode(fp.read()).decode("ascii")
@@ -142,7 +145,7 @@ def generate_storyboard(
     payload = {
         "contents": [{"parts": parts}],
         "generationConfig": {
-            "temperature": 0.75,
+            "temperature": 0.72,
             "maxOutputTokens": 2048,
             "responseMimeType": "application/json",
             "responseSchema": {
@@ -211,5 +214,62 @@ def generate_storyboard(
     return {
         "title": str(parsed.get("title") or "AI 视频解说").strip(),
         "summary": str(parsed.get("summary") or "").strip(),
-        "segments": _normalize_segments(parsed.get("segments", []), duration),
+        "segments": _normalize_segments(parsed.get("segments", []), win_start, win_end),
+    }
+
+
+def generate_storyboard(
+    frames: list[dict],
+    duration: float,
+    style_id: str = "general",
+    custom_prompt: str = "",
+    is_static: bool = False,
+    api_key: str = "",
+    model: str = "gemini-2.5-flash",
+) -> dict:
+    """将时间轴关键帧发送给 Gemini；长视频自动按 40 秒分段生成后合并。"""
+    key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise ValueError("缺少 GEMINI_API_KEY，请在环境变量或界面设置中填写 API Key")
+
+    role_prompt = _get_style_prompt(style_id, custom_prompt)
+
+    # 短中视频（<=45s）单次直接出全片；长视频按 ~40s 分窗确保每段都有充沛画面细节
+    if duration <= 45.0:
+        return _request_gemini_chunk(frames, 0.0, duration, duration, role_prompt, is_static, key, model)
+
+    chunk_span = 40.0
+    windows = []
+    cur = 0.0
+    while cur < duration:
+        nxt = min(duration, cur + chunk_span)
+        # 若最后尾段不足 10 秒，合并到前一段减少碎片
+        if duration - nxt < 10.0 and nxt < duration:
+            nxt = duration
+        windows.append((round(cur, 2), round(nxt, 2)))
+        cur = nxt
+
+    all_segments = []
+    title = "AI 视频解说"
+    summary = ""
+    prev_tail = ""
+
+    for idx, (wst, wed) in enumerate(windows):
+        sub_frames = [f for f in frames if wst - 0.5 <= f["time"] <= wed + 0.5]
+        if not sub_frames:
+            sub_frames = frames
+        chunk_res = _request_gemini_chunk(
+            sub_frames, wst, wed, duration, role_prompt, is_static, key, model, prev_tail=prev_tail
+        )
+        if idx == 0:
+            title = chunk_res["title"]
+            summary = chunk_res["summary"]
+        all_segments.extend(chunk_res["segments"])
+        if chunk_res["segments"]:
+            prev_tail = chunk_res["segments"][-1]["text"]
+
+    return {
+        "title": title,
+        "summary": summary,
+        "segments": _normalize_segments(all_segments, 0.0, duration),
     }

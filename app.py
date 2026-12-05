@@ -231,7 +231,9 @@ async def _run_analyze_pipeline(task_id: str, req: AnalyzeRequest, update_progre
     _set_task(task_id, "running", pct(0.5), "正在按时间轴均匀提取高清关键帧...")
     frames_dir = job_dir / "frames"
     shutil.rmtree(frames_dir, ignore_errors=True)
-    frames = await asyncio.to_thread(extract_frames, str(work_clip), str(frames_dir), 0.0, clip_duration, 12)
+    # 按视频总长动态分配抽帧数：短片 4-16 张，长视频最多 48 张供分窗调用
+    target_frames = min(48, max(12, int(round(clip_duration / 3.0))))
+    frames = await asyncio.to_thread(extract_frames, str(work_clip), str(frames_dir), 0.0, clip_duration, target_frames)
 
     _set_task(task_id, "running", pct(0.75), "正在调用 Gemini 生成时间轴分镜解说词...")
     storyboard = await asyncio.to_thread(
@@ -312,6 +314,7 @@ async def _run_render_pipeline(
         bgm_volume,
         burn_subtitles,
         clip_info["height"],
+        clip_info.get("codec_name", "h264"),
     )
 
     final_info = await asyncio.to_thread(probe_video, str(final_mp4))
@@ -448,6 +451,72 @@ async def get_task_status(task_id: str):
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     return task
+
+
+@app.get("/api/jobs")
+async def list_jobs():
+    """列出历史视频处理任务，便于刷新恢复或清理空间。"""
+    items = []
+    for d in JOBS_DIR.iterdir():
+        if not d.is_dir() or d.name.startswith("_") or not d.name.isalnum():
+            continue
+        meta_file = d / "meta.json"
+        if not meta_file.exists():
+            continue
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        total_bytes = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+        has_final = (d / "final.mp4").exists()
+        items.append({
+            "job_id": d.name,
+            "orig_name": meta.get("orig_name", d.name),
+            "title": (meta.get("storyboard") or {}).get("title", ""),
+            "duration": (meta.get("info") or {}).get("duration", 0.0),
+            "has_final": has_final,
+            "size_mb": round(total_bytes / (1024 * 1024), 1),
+            "mtime": meta_file.stat().st_mtime,
+            "thumb_url": f"/api/jobs/{d.name}/file/thumb.jpg" if (d / "thumb.jpg").exists() else "",
+        })
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return {"jobs": items[:20]}
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job_detail(job_id: str):
+    """恢复单个历史任务的完整上下文与已生成产物。"""
+    job_dir = _job_dir(job_id)
+    meta = _load_meta(job_dir)
+    work_clip_name = meta.get("work_clip", meta["src_file"])
+    has_final = (job_dir / "final.mp4").exists()
+    ts_bust = uuid.uuid4().hex[:6]
+    return {
+        "job_id": job_id,
+        "orig_name": meta.get("orig_name", ""),
+        "info": meta.get("info"),
+        "clip_info": meta.get("clip_info") or meta.get("info"),
+        "mode": meta.get("mode", "full"),
+        "range": meta.get("range"),
+        "is_static": meta.get("is_static", False),
+        "source_url": f"/api/jobs/{job_id}/file/{meta['src_file']}",
+        "work_clip_url": f"/api/jobs/{job_id}/file/{work_clip_name}",
+        "frames": meta.get("frames", []),
+        "storyboard": meta.get("storyboard"),
+        "last_render": meta.get("last_render"),
+        "has_final": has_final,
+        "final_url": f"/api/jobs/{job_id}/file/final.mp4?v={ts_bust}" if has_final else "",
+        "audio_url": f"/api/jobs/{job_id}/file/narration.mp3?v={ts_bust}" if (job_dir / "narration.mp3").exists() else "",
+        "srt_url": f"/api/jobs/{job_id}/file/subtitles.srt?v={ts_bust}" if (job_dir / "subtitles.srt").exists() else "",
+    }
+
+
+@app.delete("/api/jobs/{job_id}")
+async def delete_job(job_id: str):
+    """删除指定任务目录释放磁盘空间。"""
+    job_dir = _job_dir(job_id)
+    shutil.rmtree(job_dir, ignore_errors=True)
+    return {"ok": True, "deleted": job_id}
 
 
 @app.get("/api/jobs/{job_id}/file/{subpath:path}")

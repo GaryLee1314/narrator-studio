@@ -253,6 +253,22 @@
       background: rgba(239, 68, 68, 0.14); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.3);
       border-radius: 6px; padding: 5px 9px; font-size: 11.5px; cursor: pointer;
     }
+    .btn-seek {
+      background: rgba(59, 130, 246, 0.14); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.35);
+      border-radius: 6px; padding: 4px 9px; font-size: 11.5px; cursor: pointer;
+    }
+    .btn-seek:hover { background: rgba(59, 130, 246, 0.28); }
+    .frame-chip { cursor: pointer; transition: border-color 0.15s; }
+    .frame-chip:hover { border-color: var(--primary); }
+    .hist-list { display: flex; flex-direction: column; gap: 10px; max-height: 400px; overflow-y: auto; margin-top: 10px; }
+    .hist-item {
+      display: grid; grid-template-columns: 76px 1fr auto; gap: 12px; align-items: center;
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+    }
+    .hist-item img { width: 76px; height: 48px; object-fit: cover; border-radius: 6px; background: #000; }
+    .hist-title { font-size: 13px; font-weight: 700; color: var(--text); word-break: break-all; }
+    .hist-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+    .hist-ops { display: flex; gap: 6px; }
     .story-footer {
       display: flex; justify-content: space-between; align-items: center; margin-top: 12px; gap: 10px; flex-wrap: wrap;
     }
@@ -279,6 +295,9 @@
       <span class="brand-tag">音画对齐 · 自动字幕 · 多风格配音</span>
     </div>
     <div class="header-right">
+      <button class="key-pill" id="btnOpenHistory" type="button">
+        <span>历史任务 / 清理</span>
+      </button>
       <button class="key-pill" id="btnOpenSettings" type="button">
         <span class="dot-status" id="keyDot"></span>
         <span id="keyStatusText">正在检测 API Key...</span>
@@ -430,6 +449,19 @@
       <div class="modal-actions">
         <button type="button" class="btn-ghost" id="btnCloseModal">取消</button>
         <button type="button" class="btn-primary" id="btnSaveModal" style="width:auto;padding:8px 18px;">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 历史任务与空间清理弹窗 -->
+  <div class="modal-mask" id="historyModal">
+    <div class="modal-box" style="width: 580px;">
+      <div class="sec-title" style="font-size:15px;">
+        <span>历史任务记录（可恢复编辑或删除释放空间）</span>
+      </div>
+      <div class="hist-list" id="histList">正在加载...</div>
+      <div class="modal-actions">
+        <button type="button" class="btn-ghost" id="btnCloseHistory">关闭</button>
       </div>
     </div>
   </div>
@@ -717,14 +749,19 @@
         : `整片时长 ${data.clip_duration.toFixed(1)}s`;
       $("storyMeta").innerHTML = `<strong>${data.storyboard.title}</strong> · ${data.storyboard.summary} ｜ ${rangeStr}${staticTag}`;
 
-      // 渲染关键帧条
-      $("frameInfo").textContent = `共提取 ${data.frames.length} 张关键帧`;
+      // 渲染关键帧条（支持点击跳到对应时间点预览）
+      $("frameInfo").textContent = `共提取 ${data.frames.length} 张关键帧（点击缩略图可跳转画面）`;
       const strip = $("framesStrip");
       strip.innerHTML = "";
       data.frames.forEach((f) => {
         const div = document.createElement("div");
         div.className = "frame-chip";
-        div.innerHTML = `<img src="${f.url}" /><span>${f.time.toFixed(1)}s</span>`;
+        const img = document.createElement("img");
+        img.src = f.url;
+        const sp = document.createElement("span");
+        sp.textContent = `${f.time.toFixed(1)}s`;
+        div.append(img, sp);
+        div.onclick = () => seekVideoTo(f.time);
         strip.appendChild(div);
       });
 
@@ -753,47 +790,110 @@
       }
     }
 
+    function seekVideoTo(sec) {
+      const vp = $("videoPlayer");
+      if (vp.hidden) return;
+      vp.currentTime = Math.max(0, Number(sec) || 0);
+      vp.play().catch(() => {});
+    }
+
     function renderSegmentsDOM() {
       const list = $("segList");
       list.innerHTML = "";
       state.segments.forEach((seg, idx) => {
         const row = document.createElement("div");
         row.className = "seg-row";
-        const dur = Math.max(0.5, seg.end - seg.start);
-        const recChars = Math.round(dur * 4);
-        const align = state.alignedInfo.find((a) => a.index === idx);
-        let badgeHtml = `<span class="seg-badge">建议 ≤ ${recChars} 字（当前 ${seg.text.length} 字）</span>`;
-        if (align) {
-          badgeHtml = align.trimmed
-            ? `<span class="seg-badge warn">原声 ${align.raw_dur}s → 已加速并微调至 ${align.aligned_dur}s</span>`
-            : `<span class="seg-badge ok">已对齐：${align.actual_start.toFixed(1)}s - ${align.actual_end.toFixed(1)}s（${align.aligned_dur}s）</span>`;
-        }
 
-        row.innerHTML = `
-          <div>
-            <div class="time-inputs">
-              <input type="number" step="0.1" min="0" value="${seg.start}" data-field="start" data-idx="${idx}" />
-              <span>-</span>
-              <input type="number" step="0.1" min="0.5" value="${seg.end}" data-field="end" data-idx="${idx}" />
-              <span>s</span>
-            </div>
-            ${badgeHtml}
-          </div>
-          <textarea data-field="text" data-idx="${idx}">${seg.text}</textarea>
-          <div class="seg-ops">
-            <span style="font-size:11px;color:var(--muted);">#${idx + 1}</span>
-            <button type="button" class="btn-del" data-idx="${idx}">删除</button>
-          </div>
-        `;
-        list.appendChild(row);
-      });
+        const leftBox = document.createElement("div");
+        const timeWrap = document.createElement("div");
+        timeWrap.className = "time-inputs";
 
-      list.querySelectorAll(".btn-del").forEach((btn) => {
-        btn.onclick = () => {
+        const inStart = document.createElement("input");
+        inStart.type = "number";
+        inStart.step = "0.1";
+        inStart.min = "0";
+        inStart.value = seg.start;
+        inStart.dataset.field = "start";
+
+        const dash = document.createElement("span");
+        dash.textContent = "-";
+
+        const inEnd = document.createElement("input");
+        inEnd.type = "number";
+        inEnd.step = "0.1";
+        inEnd.min = "0.5";
+        inEnd.value = seg.end;
+        inEnd.dataset.field = "end";
+
+        const unit = document.createElement("span");
+        unit.textContent = "s";
+        timeWrap.append(inStart, dash, inEnd, unit);
+
+        const badge = document.createElement("span");
+        badge.className = "seg-badge";
+
+        const ta = document.createElement("textarea");
+        ta.dataset.field = "text";
+        ta.value = seg.text;
+
+        const updateBadge = (useAlign) => {
+          const stVal = Number(inStart.value || 0);
+          const edVal = Number(inEnd.value || 0);
+          const dur = Math.max(0.5, edVal - stVal);
+          const recChars = Math.max(4, Math.round(dur * 3.5));
+          const align = useAlign ? state.alignedInfo.find((a) => a.index === idx) : null;
+          if (align) {
+            if (align.trimmed) {
+              badge.className = "seg-badge warn";
+              badge.textContent = `原声 ${align.raw_dur}s → 已加速微调至 ${align.aligned_dur}s`;
+            } else {
+              badge.className = "seg-badge ok";
+              badge.textContent = `已对齐：${align.actual_start.toFixed(1)}s - ${align.actual_end.toFixed(1)}s（${align.aligned_dur}s）`;
+            }
+            return;
+          }
+          const len = ta.value.trim().length;
+          if (len > recChars) {
+            badge.className = "seg-badge warn";
+            badge.textContent = `当前 ${len} 字（建议 ≤ ${recChars} 字，可能触发加速）`;
+          } else {
+            badge.className = "seg-badge";
+            badge.textContent = `当前 ${len} 字 / 建议 ≤ ${recChars} 字`;
+          }
+        };
+
+        updateBadge(true);
+        ta.oninput = () => updateBadge(false);
+        inStart.oninput = () => updateBadge(false);
+        inEnd.oninput = () => updateBadge(false);
+
+        leftBox.append(timeWrap, badge);
+
+        const ops = document.createElement("div");
+        ops.className = "seg-ops";
+        const idxLabel = document.createElement("span");
+        idxLabel.style.cssText = "font-size:11px;color:var(--muted);";
+        idxLabel.textContent = `#${idx + 1}`;
+
+        const btnSeek = document.createElement("button");
+        btnSeek.type = "button";
+        btnSeek.className = "btn-seek";
+        btnSeek.textContent = "定位";
+        btnSeek.onclick = () => seekVideoTo(inStart.value);
+
+        const btnDel = document.createElement("button");
+        btnDel.type = "button";
+        btnDel.className = "btn-del";
+        btnDel.textContent = "删除";
+        btnDel.onclick = () => {
           syncSegmentsFromDOM();
-          state.segments.splice(Number(btn.dataset.idx), 1);
+          state.segments.splice(idx, 1);
           renderSegmentsDOM();
         };
+
+        ops.append(idxLabel, btnSeek, btnDel);
+        row.append(leftBox, ta, ops);
+        list.appendChild(row);
       });
     }
 
@@ -867,6 +967,110 @@
       updateKeyBadge();
       $("settingsModal").classList.remove("show");
     };
+
+    // 历史任务弹窗与恢复/清理
+    $("btnOpenHistory").onclick = async () => {
+      $("historyModal").classList.add("show");
+      await refreshHistoryList();
+    };
+    $("btnCloseHistory").onclick = () => $("historyModal").classList.remove("show");
+
+    async function refreshHistoryList() {
+      const box = $("histList");
+      box.textContent = "正在加载...";
+      const res = await fetch("/api/jobs");
+      const data = await res.json();
+      if (!data.jobs.length) {
+        box.innerHTML = `<span style="color:var(--muted);font-size:13px;">暂无历史任务记录</span>`;
+        return;
+      }
+      box.innerHTML = "";
+      data.jobs.forEach((j) => {
+        const item = document.createElement("div");
+        item.className = "hist-item";
+
+        const img = document.createElement("img");
+        if (j.thumb_url) img.src = j.thumb_url;
+
+        const infoDiv = document.createElement("div");
+        const titleDiv = document.createElement("div");
+        titleDiv.className = "hist-title";
+        titleDiv.textContent = j.title ? `${j.title}（${j.orig_name}）` : j.orig_name;
+        const subDiv = document.createElement("div");
+        subDiv.className = "hist-sub";
+        subDiv.textContent = `${j.duration.toFixed(1)}s · 占用 ${j.size_mb} MB · ${j.has_final ? "已出成片" : "未合成"}`;
+        infoDiv.append(titleDiv, subDiv);
+
+        const ops = document.createElement("div");
+        ops.className = "hist-ops";
+        const btnLoad = document.createElement("button");
+        btnLoad.type = "button";
+        btnLoad.className = "btn-seek";
+        btnLoad.textContent = "加载";
+        btnLoad.onclick = () => loadHistoryJob(j.job_id);
+
+        const btnRm = document.createElement("button");
+        btnRm.type = "button";
+        btnRm.className = "btn-del";
+        btnRm.textContent = "删除";
+        btnRm.onclick = async () => {
+          await fetch(`/api/jobs/${j.job_id}`, { method: "DELETE" });
+          await refreshHistoryList();
+        };
+
+        ops.append(btnLoad, btnRm);
+        item.append(img, infoDiv, ops);
+        box.appendChild(item);
+      });
+    }
+
+    async function loadHistoryJob(jobId) {
+      const res = await fetch(`/api/jobs/${jobId}`);
+      if (!res.ok) return alert("加载任务失败");
+      const d = await res.json();
+      state.jobId = d.job_id;
+      state.sourceUrl = d.source_url;
+      state.workClipUrl = d.work_clip_url;
+      state.clipDuration = (d.clip_info || d.info).duration;
+      state.finalUrl = d.final_url || "";
+      state.segments = (d.storyboard && d.storyboard.segments) || [];
+      state.alignedInfo = [];
+
+      $("fileMeta").classList.add("show");
+      $("metaName").textContent = d.orig_name;
+      $("metaSpec").textContent = `${d.info.width}×${d.info.height} · ${d.info.fps}fps · ${d.info.duration.toFixed(1)}s`;
+      $("metaAudio").textContent = d.info.has_audio ? "包含原声（可混音）" : "无音轨（纯画面）";
+
+      $("btnOneClick").disabled = false;
+      $("btnAnalyzeOnly").disabled = false;
+      $("btnViewSource").disabled = false;
+
+      if (d.storyboard) {
+        applyAnalyzeResult({
+          job_id: d.job_id,
+          mode: d.mode,
+          range: d.range || { start: 0, end: d.info.duration },
+          clip_duration: state.clipDuration,
+          is_static: d.is_static,
+          work_clip_url: d.work_clip_url,
+          frames: d.frames,
+          storyboard: d.storyboard,
+        });
+      }
+      if (d.has_final) {
+        $("btnViewFinal").disabled = false;
+        showVideo(d.final_url, "final");
+        $("dlMp4").href = d.final_url + "&download=1";
+        $("dlMp3").href = d.audio_url + "&download=1";
+        $("dlSrt").href = d.srt_url + "&download=1";
+        ["dlMp4", "dlMp3", "dlSrt"].forEach((id) => $(id).classList.remove("disabled"));
+      } else {
+        $("btnViewFinal").disabled = true;
+        showVideo(d.source_url, "source");
+        resetDownloads();
+      }
+      $("historyModal").classList.remove("show");
+    }
 
     init();
   </script>

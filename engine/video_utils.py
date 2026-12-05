@@ -53,6 +53,7 @@ def probe_video(video_path: str) -> dict:
         "height": height,
         "fps": round(fps, 2),
         "has_audio": a_stream is not None,
+        "codec_name": str(v_stream.get("codec_name") or "").lower(),
     }
 
 
@@ -195,47 +196,44 @@ def extract_frames(
     frames_dir: str,
     start: float,
     end: float,
-    max_frames: int = 12,
+    max_frames: int = 16,
+    idx_offset: int = 0,
 ) -> list[dict]:
-    """在指定时间区间内均匀抽取带时间戳的关键帧（支持静止视频与中文路径）。"""
+    """在指定时间区间内用 FFmpeg 快速抽帧（兼容 VFR/HEVC/静止视频及中文路径）。"""
     os.makedirs(frames_dir, exist_ok=True)
     span = max(0.1, end - start)
-    # 短视频也至少抽 4 帧，长视频最多抽 max_frames 帧
-    count = min(max_frames, max(4, int(round(span / 2.0))))
+    # 短视频至少抽 4 帧，长区间最多抽 max_frames 帧
+    count = min(max_frames, max(4, int(round(span / 2.2))))
     if span <= 4.0:
         count = 4
 
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise ValueError("无法打开视频文件进行抽帧")
-
     results = []
+    scale_vf = "scale='if(gt(iw,ih),min(896,iw),-2)':'if(gt(iw,ih),-2,min(896,ih))'"
     for i in range(count):
-        # 在 [start, end] 内部均匀分布，避开最末尾黑帧
         ratio = (i + 0.5) / count
         t_abs = start + span * ratio
         t_rel = t_abs - start
-        cap.set(cv2.CAP_PROP_POS_MSEC, t_abs * 1000.0)
-        ok, frame = cap.read()
-        if not ok:
-            continue
-
-        # 缩放最长边到 896px，既保留足够细节又节省网络与 token
-        h, w = frame.shape[:2]
-        max_side = max(h, w)
-        if max_side > 896:
-            scale = 896.0 / max_side
-            frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
-
-        fname = f"frame_{i:02d}_{t_rel:05.1f}s.jpg"
+        fname = f"frame_{idx_offset + i:03d}_{t_abs:06.1f}s.jpg"
         fpath = os.path.join(frames_dir, fname)
-        ok_enc, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 86])
-        if ok_enc:
-            with open(fpath, "wb") as f:
-                f.write(buf.tobytes())
-            results.append({"time": round(t_rel, 2), "abs_time": round(t_abs, 2), "path": fpath, "name": fname})
 
-    cap.release()
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-ss", f"{t_abs:.3f}",
+            "-i", video_path,
+            "-frames:v", "1",
+            "-vf", scale_vf,
+            "-q:v", "3",
+            fpath,
+        ]
+        res = subprocess.run(cmd, capture_output=True)
+        if res.returncode == 0 and os.path.exists(fpath) and os.path.getsize(fpath) > 0:
+            results.append({
+                "time": round(t_abs, 2),
+                "rel_time": round(t_rel, 2),
+                "path": fpath,
+                "name": fname,
+            })
+
     if not results:
         raise ValueError("未能从视频中提取出任何画面帧")
     return results
