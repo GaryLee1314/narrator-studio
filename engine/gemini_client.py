@@ -1,0 +1,215 @@
+"""Gemini 多模态分析与时间轴结构化分镜解说生成客户端。"""
+import base64
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+STYLE_CATALOG = [
+    {
+        "id": "general",
+        "name": "通用质感解说",
+        "desc": "自然流畅、重点突出、节奏紧凑，适合任意题材视频",
+        "prompt": "你是一名专业视频配音编导，请根据画面内容写出自然、有感染力、信息准确、像专业短片一样的旁白解说。",
+    },
+    {
+        "id": "viral",
+        "name": "爆款短视频",
+        "desc": "前3秒抓人眼球，短句节奏快，适合抖音/小红书传播",
+        "prompt": "你是一名爆款短视频文案高手，开头第一句必须吸睛有悬念或强画面感，语言口语化、有节奏感、不啰嗦。",
+    },
+    {
+        "id": "sports",
+        "name": "体育激情解说",
+        "desc": "把任何画面动作都当成顶级赛事现场直播，反差感十足",
+        "prompt": "你是一名专业体育赛事直播解说员，请把画面里主角的一举一动当成竞技动作来解说，有铺垫、有高潮、幽默但不尬。",
+    },
+    {
+        "id": "vlog",
+        "name": "温暖治愈旁白",
+        "desc": "细腻温柔有呼吸感，适合生活日常、宠物、旅行记录",
+        "prompt": "你是一名温暖细腻的Vlog旁白作者，擅长捕捉光影、神态与生活小确幸，用松弛治愈的语气陪伴观众看完整段画面。",
+    },
+    {
+        "id": "documentary",
+        "name": "纪录片/科普风",
+        "desc": "沉稳克制、娓娓道来，适合产品展示、风景、知识画面",
+        "prompt": "你是一名纪录片撰稿人，风格沉稳克制、观察入微，善于提炼画面质感、细节与背后的故事感。",
+    },
+    {
+        "id": "humor",
+        "name": "一本正经吐槽",
+        "desc": "温和幽默、自带吐槽梗，让日常画面秒变搞笑短片",
+        "prompt": "你是一名擅长冷幽默的脱口秀配音作者，用一本正经的播音腔调侃画面里的可爱或有趣细节，轻松好笑不生硬。",
+    },
+    {
+        "id": "custom",
+        "name": "自定义风格",
+        "desc": "完全按照你在下方输入的角色设定与要求生成解说",
+        "prompt": "",
+    },
+]
+
+
+def _get_style_prompt(style_id: str, custom_prompt: str) -> str:
+    """根据风格 ID 获取对应的角色指令。"""
+    if style_id == "custom" and custom_prompt.strip():
+        return custom_prompt.strip()
+    for item in STYLE_CATALOG:
+        if item["id"] == style_id and item["prompt"]:
+            base = item["prompt"]
+            if custom_prompt.strip():
+                base += f"\n额外创作要求：{custom_prompt.strip()}"
+            return base
+    return STYLE_CATALOG[0]["prompt"]
+
+
+def _normalize_segments(raw_segments: list[dict], duration: float) -> list[dict]:
+    """校验并修正模型返回的时间轴片段，保证严格落在 [0, duration] 且不重叠。"""
+    cleaned = []
+    for item in raw_segments:
+        txt = str(item.get("text", "")).strip()
+        if not txt:
+            continue
+        st = max(0.0, min(float(item.get("start", 0.0)), max(0.0, duration - 0.5)))
+        ed = max(st + 0.5, min(float(item.get("end", duration)), duration))
+        cleaned.append({"start": round(st, 2), "end": round(ed, 2), "text": txt})
+
+    if not cleaned:
+        raise ValueError("模型未返回任何有效的分镜解说内容")
+
+    cleaned.sort(key=lambda x: x["start"])
+    # 确保相邻片段不交叉重叠
+    for i in range(len(cleaned) - 1):
+        if cleaned[i]["end"] > cleaned[i + 1]["start"] - 0.1:
+            mid_end = max(cleaned[i]["start"] + 0.5, cleaned[i + 1]["start"] - 0.12)
+            cleaned[i]["end"] = round(mid_end, 2)
+            if cleaned[i + 1]["start"] < cleaned[i]["end"] + 0.1:
+                cleaned[i + 1]["start"] = round(min(duration - 0.4, cleaned[i]["end"] + 0.12), 2)
+                cleaned[i + 1]["end"] = round(max(cleaned[i + 1]["start"] + 0.4, cleaned[i + 1]["end"]), 2)
+    return cleaned
+
+
+def generate_storyboard(
+    frames: list[dict],
+    duration: float,
+    style_id: str = "general",
+    custom_prompt: str = "",
+    is_static: bool = False,
+    api_key: str = "",
+    model: str = "gemini-2.5-flash",
+) -> dict:
+    """将时间轴关键帧发送给 Gemini，生成严格按时间对齐的 JSON 分镜脚本。"""
+    key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise ValueError("缺少 GEMINI_API_KEY，请在环境变量或界面设置中填写 API Key")
+
+    role_prompt = _get_style_prompt(style_id, custom_prompt)
+    ideal_count = max(2, min(14, int(round(duration / 4.2))))
+    total_chars = max(16, int(round(duration * 3.8)))
+
+    static_hint = (
+        "注意：检测到该视频画面变化很小（偏静态/微动），请重点描写主体神态、服装造型、构图光影或意境氛围，不要强行虚构不存在的剧烈动作。"
+        if is_static
+        else "请严格按照各时间点画面里真实出现的对象与动作来写，禁止凭空编造画面里没有的人物或道具。"
+    )
+
+    frame_timeline = "、".join(f"{f['time']:.1f}s" for f in frames)
+    instruction = f"""{role_prompt}
+
+【视频信息】
+- 视频总时长：{duration:.2f} 秒
+- 附带关键帧时间点（共 {len(frames)} 张，按时间先后排列）：{frame_timeline}
+- 画面观察要求：{static_hint}
+
+【严格时间轴与字数约束】
+1. 请将整段 {duration:.2f} 秒的视频拆分成约 {ideal_count} 段连续的分镜解说（片段之间可以留 0.1-0.3 秒自然停顿）。
+2. 每段必须给出精确的 start（秒）和 end（秒），且 0 <= start < end <= {duration:.2f}，时间顺序递增不重叠。
+3. **极其重要——配音语速限制**：中文正常配音约为每秒 3.8~4.2 个字。每段的 text 字数必须严格控制在 `(end - start) * 3.8` 个汉字以内！全片总字数约 {total_chars} 字左右。宁可精炼留白，也绝不能超长。
+4. text 中只写纯粹的口播解说词，不要带序号、不要带引号、不要出现“根据截图”“这段视频显示”等元话语。
+5. title 为 15 字以内的片名，summary 为 30 字以内的画面内容概括。"""
+
+    parts = [{"text": instruction}]
+    for f in frames:
+        parts.append({"text": f"[时间点 {f['time']:.1f}s 画面]"})
+        with open(f["path"], "rb") as fp:
+            b64 = base64.b64encode(fp.read()).decode("ascii")
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "temperature": 0.75,
+            "maxOutputTokens": 2048,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "title": {"type": "STRING"},
+                    "summary": {"type": "STRING"},
+                    "segments": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "start": {"type": "NUMBER"},
+                                "end": {"type": "NUMBER"},
+                                "text": {"type": "STRING"},
+                            },
+                            "required": ["start", "end", "text"],
+                        },
+                    },
+                },
+                "required": ["title", "summary", "segments"],
+            },
+        },
+    }
+
+    raw_body = json.dumps(payload).encode("utf-8")
+    url = API_URL.format(model=model)
+    last_err = None
+    resp_data = None
+
+    # 针对模型临时过载(429/5xx)或瞬时网络波动做自动退避重试
+    for attempt in range(4):
+        req = urllib.request.Request(
+            url,
+            data=raw_body,
+            headers={"Content-Type": "application/json", "x-goog-api-key": key},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                resp_data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:600]
+            last_err = RuntimeError(f"Gemini API 请求失败 HTTP {e.code}: {detail}")
+            if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                time.sleep(1.5 * (2 ** attempt))
+                continue
+            raise last_err
+        except urllib.error.URLError as e:
+            last_err = RuntimeError(f"Gemini API 网络连接异常: {e.reason}")
+            if attempt < 3:
+                time.sleep(1.5 * (2 ** attempt))
+                continue
+            raise last_err
+
+    if resp_data is None:
+        raise last_err or RuntimeError("Gemini API 调用失败")
+
+    try:
+        raw_text = resp_data["candidates"][0]["content"]["parts"][0]["text"]
+        parsed = json.loads(raw_text)
+    except (KeyError, IndexError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"Gemini 返回格式解析失败: {e}")
+
+    return {
+        "title": str(parsed.get("title") or "AI 视频解说").strip(),
+        "summary": str(parsed.get("summary") or "").strip(),
+        "segments": _normalize_segments(parsed.get("segments", []), duration),
+    }

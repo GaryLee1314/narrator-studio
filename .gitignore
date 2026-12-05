@@ -1,0 +1,28 @@
+# Python 与 uv 虚拟环境
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 环境变量与密钥
+.env
+.env.*
+
+# 运行时生成的视频、音频、字幕与缓存任务目录
+jobs/
+out/
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+*.mp3
+*.wav
+*.srt
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
