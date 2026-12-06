@@ -76,3 +76,7 @@ narrator-studio/
 2. 运行 `.\start_tunnel.ps1`（建议设置环境变量 `STUDIO_ACCESS_TOKEN` 开启网页访问口令，若需绑定个人域名可设置 `CF_TUNNEL_TOKEN`）。
 
 </details>
+
+## 开源协议
+
+本项目源码基于 [MIT License](LICENSE) 开源（Copyright © 2026 GaryLee1314）。调用 Gemini API、微软 `edge-tts` 等第三方在线服务时，请自行遵守对应平台的服务条款。
