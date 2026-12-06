@@ -761,15 +761,25 @@
       }
     };
 
-    // 轮询任务状态
+    // 轮询任务状态（支持瞬时网络波动重试，避免偶发掉线中断）
     async function pollTask(taskId) {
+      let failCount = 0;
       while (true) {
-        const res = await apiFetch(`/api/tasks/${taskId}`);
-        const t = await res.json();
-        setBusy(true, t.progress, t.stage);
-        if (t.status === "done") return t.result;
-        if (t.status === "error") throw new Error(t.error || "执行失败");
-        await new Promise((r) => setTimeout(r, 700));
+        try {
+          const res = await apiFetch(`/api/tasks/${taskId}`);
+          const t = await parseJsonSafe(res);
+          failCount = 0;
+          setBusy(true, t.progress, t.stage);
+          if (t.status === "done") return t.result;
+          if (t.status === "error") throw new Error(t.error || "执行失败");
+        } catch (err) {
+          if (err.message && (err.message.includes("口令") || !err.message.includes("HTTP") && !err.message.includes("fetch"))) {
+            throw err;
+          }
+          failCount++;
+          if (failCount >= 6) throw err;
+        }
+        await new Promise((r) => setTimeout(r, 800));
       }
     }
 

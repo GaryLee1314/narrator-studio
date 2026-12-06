@@ -17,6 +17,21 @@ VOICE_CATALOG = [
 ]
 
 
+def _run_cmd(cmd: list[str], cwd: str | None = None, timeout: int = 180) -> subprocess.CompletedProcess:
+    """安全执行外部命令，禁止等待 stdin 并设置超时防止永久阻塞。"""
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=True,
+    )
+
+
 def probe_audio_duration(audio_path: str) -> float:
     """使用 ffprobe 精确读取音频文件时长（秒）。"""
     cmd = [
@@ -25,16 +40,26 @@ def probe_audio_duration(audio_path: str) -> float:
         "-show_format",
         audio_path,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=True)
+    res = _run_cmd(cmd, timeout=30)
     data = json.loads(res.stdout)
     return float(data.get("format", {}).get("duration") or 0.0)
 
 
 async def _synthesize_one(text: str, voice: str, rate_pct: int, out_path: str) -> None:
-    """调用 edge-tts 异步生成单句语音。"""
+    """调用 edge-tts 异步生成单句语音，带超时控制与自动重试。"""
     rate_str = f"{rate_pct:+d}%"
-    comm = edge_tts.Communicate(text=text, voice=voice, rate=rate_str)
-    await comm.save(out_path)
+    last_err = None
+    for attempt in range(3):
+        try:
+            comm = edge_tts.Communicate(text=text, voice=voice, rate=rate_str)
+            await asyncio.wait_for(comm.save(out_path), timeout=35.0)
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                return
+            last_err = RuntimeError("edge-tts 生成音频为空")
+        except Exception as e:
+            last_err = e
+            await asyncio.sleep(0.8 * (attempt + 1))
+    raise RuntimeError(f"语音合成超时或失败：{last_err}")
 
 
 def _format_atempo_chain(factor: float) -> str:
@@ -56,8 +81,8 @@ def _adjust_audio_to_slot(src_mp3: str, dst_wav: str, raw_dur: float, slot_dur: 
     trimmed = False
     if raw_dur <= slot_dur:
         # 直接转为统一采样率 WAV 便于后续无损精度拼接混音
-        cmd = ["ffmpeg", "-y", "-v", "error", "-i", src_mp3, "-ar", "44100", "-ac", "2", dst_wav]
-        subprocess.run(cmd, check=True)
+        cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error", "-i", src_mp3, "-ar", "44100", "-ac", "2", dst_wav]
+        _run_cmd(cmd, timeout=60)
         return raw_dur, trimmed
 
     factor = raw_dur / max(slot_dur, 0.35)
@@ -74,13 +99,13 @@ def _adjust_audio_to_slot(src_mp3: str, dst_wav: str, raw_dur: float, slot_dur: 
         af = atempo
 
     cmd = [
-        "ffmpeg", "-y", "-v", "error",
+        "ffmpeg", "-y", "-nostdin", "-v", "error",
         "-i", src_mp3,
         "-af", af,
         "-ar", "44100", "-ac", "2",
         dst_wav,
     ]
-    subprocess.run(cmd, check=True)
+    _run_cmd(cmd, timeout=60)
     actual_dur = min(slot_dur, probe_audio_duration(dst_wav))
     return actual_dur, trimmed
 
@@ -181,7 +206,7 @@ async def render_aligned_narration(
         raw_mp3 = os.path.join(tts_dir, f"raw_{i:02d}.mp3")
         aligned_wav = os.path.join(tts_dir, f"aligned_{i:02d}.wav")
         await _synthesize_one(seg["text"], voice, rate_pct, raw_mp3)
-        raw_dur = probe_audio_duration(raw_mp3)
+        raw_dur = await asyncio.to_thread(probe_audio_duration, raw_mp3)
 
         # 若超出画面窗口超过 5%，优先通过 TTS 原生语速重配（比后期音频拉伸更自然）
         if raw_dur > slot_dur * 1.05:
@@ -190,9 +215,9 @@ async def render_aligned_narration(
             native_rate = min(45, max(rate_pct + 5, int(round((needed_speed - 1.0) * 100))))
             if native_rate > rate_pct:
                 await _synthesize_one(seg["text"], voice, native_rate, raw_mp3)
-                raw_dur = probe_audio_duration(raw_mp3)
+                raw_dur = await asyncio.to_thread(probe_audio_duration, raw_mp3)
 
-        actual_dur, trimmed = _adjust_audio_to_slot(raw_mp3, aligned_wav, raw_dur, slot_dur)
+        actual_dur, trimmed = await asyncio.to_thread(_adjust_audio_to_slot, raw_mp3, aligned_wav, raw_dur, slot_dur)
 
         if trimmed:
             warnings.append(f"第 {i + 1} 句台词较长，已自动加速并微调至 {slot_dur:.1f}s")
@@ -211,7 +236,7 @@ async def render_aligned_narration(
 
     # 通过 adelay + amix 把所有句精确安放在对应毫秒刻度，输出严格等于 clip_duration 的解说音轨
     narration_mp3 = os.path.join(job_dir, "narration.mp3")
-    cmd = ["ffmpeg", "-y", "-v", "error"]
+    cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error"]
     filter_parts = []
     mix_labels = []
     for idx, item in enumerate(aligned):
@@ -223,25 +248,26 @@ async def render_aligned_narration(
 
     if len(aligned) == 1:
         filter_parts.append(
-            f"{mix_labels[0]}apad,atrim=0:{clip_duration:.3f}[outa]"
+            f"{mix_labels[0]}apad=whole_dur={clip_duration:.3f}[outa]"
         )
     else:
         filter_parts.append(
             f"{''.join(mix_labels)}amix=inputs={len(aligned)}:normalize=0:dropout_transition=0,"
-            f"apad,atrim=0:{clip_duration:.3f}[outa]"
+            f"apad=whole_dur={clip_duration:.3f}[outa]"
         )
 
     cmd.extend([
         "-filter_complex", ";".join(filter_parts),
         "-map", "[outa]",
+        "-t", f"{clip_duration:.3f}",
         "-c:a", "libmp3lame",
         "-b:a", "192k",
         narration_mp3,
     ])
-    subprocess.run(cmd, check=True)
+    await asyncio.to_thread(_run_cmd, cmd, None, 120)
 
     srt_path = os.path.join(job_dir, "subtitles.srt")
-    write_srt(aligned, srt_path)
+    await asyncio.to_thread(write_srt, aligned, srt_path)
 
     return {
         "narration_mp3": narration_mp3,
@@ -267,7 +293,7 @@ def compose_final_video(
     job_dir = os.path.dirname(os.path.abspath(srt_path))
     srt_name = os.path.basename(srt_path)
 
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", video_path, "-i", narration_mp3]
+    cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error", "-i", video_path, "-i", narration_mp3]
 
     # 音频混合逻辑：使用 sidechaincompress 自动闪避，说话时原声自动压低，停顿时自然回升
     if has_audio and bgm_volume > 0.01:
@@ -279,10 +305,10 @@ def compose_final_video(
             f"volume=1.05,asplit=2[vo_sc][vo_mix];"
             f"[bgm_base][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=80:release=400[bgm_ducked];"
             f"[bgm_ducked][vo_mix]amix=inputs=2:duration=first:normalize=0,"
-            f"apad,atrim=0:{clip_duration:.3f}[finala]"
+            f"apad=whole_dur={clip_duration:.3f}[finala]"
         )
     else:
-        audio_filter = f"[1:a]apad,atrim=0:{clip_duration:.3f}[finala]"
+        audio_filter = f"[1:a]apad=whole_dur={clip_duration:.3f}[finala]"
 
     if burn_subtitles:
         # 商用清晰字幕样式：白字黑描边带微透明底衬，适应横竖屏
@@ -325,4 +351,4 @@ def compose_final_video(
         ])
 
     # 在 job_dir 下运行以便 subtitles 滤镜直接使用相对路径 subtitles.srt
-    subprocess.run(cmd, cwd=job_dir, check=True)
+    _run_cmd(cmd, cwd=job_dir, timeout=240)

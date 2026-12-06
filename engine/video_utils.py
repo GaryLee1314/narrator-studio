@@ -15,7 +15,7 @@ def probe_video(video_path: str) -> dict:
         "-show_streams",
         video_path,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=True)
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=30, check=True)
     info = json.loads(res.stdout)
 
     fmt = info.get("format", {})
@@ -61,14 +61,14 @@ def create_thumbnail(video_path: str, out_path: str, duration: float) -> None:
     """截取视频开头封面缩略图。"""
     t = min(0.5, max(0.0, duration * 0.1))
     cmd = [
-        "ffmpeg", "-y", "-v", "error",
+        "ffmpeg", "-y", "-nostdin", "-v", "error",
         "-ss", f"{t:.2f}",
         "-i", video_path,
         "-frames:v", "1",
         "-vf", "scale='min(640,iw)':-2",
         out_path,
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, stdin=subprocess.DEVNULL, timeout=30, check=True)
 
 
 def detect_highlight(
@@ -217,7 +217,7 @@ def extract_frames(
         fpath = os.path.join(frames_dir, fname)
 
         cmd = [
-            "ffmpeg", "-y", "-v", "error",
+            "ffmpeg", "-y", "-nostdin", "-v", "error",
             "-ss", f"{t_abs:.3f}",
             "-i", video_path,
             "-frames:v", "1",
@@ -225,7 +225,7 @@ def extract_frames(
             "-q:v", "3",
             fpath,
         ]
-        res = subprocess.run(cmd, capture_output=True)
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         if res.returncode == 0 and os.path.exists(fpath) and os.path.getsize(fpath) > 0:
             results.append({
                 "time": round(t_abs, 2),
@@ -242,7 +242,7 @@ def extract_frames(
 def cut_clip(src_path: str, dst_path: str, start: float, end: float) -> None:
     """精确切片到目标路径（统一转为标准 h264/aac MP4 便于后续合成与浏览器播放）。"""
     cmd = [
-        "ffmpeg", "-y", "-v", "error",
+        "ffmpeg", "-y", "-nostdin", "-v", "error",
         "-ss", f"{start:.3f}",
         "-to", f"{end:.3f}",
         "-i", src_path,
@@ -254,4 +254,4 @@ def cut_clip(src_path: str, dst_path: str, start: float, end: float) -> None:
         "-b:a", "192k",
         dst_path,
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, stdin=subprocess.DEVNULL, timeout=180, check=True)
