@@ -146,7 +146,7 @@ def _request_gemini_chunk(
         "contents": [{"parts": parts}],
         "generationConfig": {
             "temperature": 0.72,
-            "maxOutputTokens": 2048,
+            "maxOutputTokens": 4096,
             "responseMimeType": "application/json",
             "responseSchema": {
                 "type": "OBJECT",
