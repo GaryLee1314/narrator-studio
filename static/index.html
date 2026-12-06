@@ -453,6 +453,22 @@
     </div>
   </div>
 
+  <!-- 访问口令解锁弹窗（开启 STUDIO_ACCESS_TOKEN 后显示） -->
+  <div class="modal-mask" id="authModal" style="z-index: 80;">
+    <div class="modal-box" style="width: 400px;">
+      <div class="sec-title" style="font-size:15px;"><span>公网访问口令验证</span></div>
+      <p style="font-size:12.5px;color:var(--muted);line-height:1.55;">
+        当前工作台已启用访问口令保护，请输入正确的口令后继续使用：
+      </p>
+      <label class="field-label">访问口令</label>
+      <input type="password" id="inputAccessToken" placeholder="输入启动时设置的 STUDIO_ACCESS_TOKEN" />
+      <div id="authErrMsg" style="font-size:12px;color:#f87171;margin-top:8px;min-height:16px;"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn-primary" id="btnVerifyToken" style="width:100%;">解锁工作台</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 历史任务与空间清理弹窗 -->
   <div class="modal-mask" id="historyModal">
     <div class="modal-box" style="width: 580px;">
@@ -476,6 +492,8 @@
       mode: "full",
       styleId: "general",
       hasEnvKey: false,
+      authRequired: false,
+      accessToken: localStorage.getItem("studio_access_token") || "",
       apiKey: localStorage.getItem("studio_api_key") || "",
       model: localStorage.getItem("studio_model") || "gemini-2.5-flash",
       segments: [],
@@ -485,16 +503,53 @@
 
     const $ = (id) => document.getElementById(id);
 
+    function withToken(url) {
+      if (!url || !state.accessToken) return url;
+      const sep = url.includes("?") ? "&" : "?";
+      return `${url}${sep}token=${encodeURIComponent(state.accessToken)}`;
+    }
+
+    async function apiFetch(url, options = {}) {
+      const headers = new Headers(options.headers || {});
+      if (state.accessToken) {
+        headers.set("X-Studio-Token", state.accessToken);
+      }
+      const res = await fetch(url, { ...options, headers });
+      if (res.status === 401 && state.authRequired) {
+        $("authModal").classList.add("show");
+        throw new Error("访问口令无效或未验证，请先输入口令");
+      }
+      return res;
+    }
+
+    async function verifySavedToken() {
+      if (!state.authRequired) return true;
+      if (!state.accessToken) {
+        $("authModal").classList.add("show");
+        return false;
+      }
+      const res = await fetch("/api/auth/check", {
+        headers: { "X-Studio-Token": state.accessToken },
+      });
+      if (!res.ok) {
+        $("authModal").classList.add("show");
+        return false;
+      }
+      return true;
+    }
+
     async function init() {
       const res = await fetch("/api/config");
       const cfg = await res.json();
       state.hasEnvKey = cfg.has_env_key;
+      state.authRequired = Boolean(cfg.auth_required);
       if (!localStorage.getItem("studio_model") && cfg.default_model) {
         state.model = cfg.default_model;
       }
       $("selectModel").value = state.model;
       $("inputApiKey").value = state.apiKey;
       updateKeyBadge();
+      await verifySavedToken();
 
       // 渲染风格列表
       const sg = $("styleGrid");
@@ -551,7 +606,7 @@
       const fd = new FormData();
       fd.append("file", file);
       try {
-        const res = await fetch("/api/upload", { method: "POST", body: fd });
+        const res = await apiFetch("/api/upload", { method: "POST", body: fd });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "上传失败");
 
@@ -615,7 +670,7 @@
       btn.disabled = true;
       btn.textContent = "生成中...";
       try {
-        const res = await fetch("/api/voice-preview", {
+        const res = await apiFetch("/api/voice-preview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -625,7 +680,7 @@
         });
         const data = await res.json();
         const audio = $("previewAudio");
-        audio.src = data.audio_url;
+        audio.src = withToken(data.audio_url);
         await audio.play();
       } catch (e) {
         alert("试听失败：" + e.message);
@@ -638,7 +693,7 @@
     // 轮询任务状态
     async function pollTask(taskId) {
       while (true) {
-        const res = await fetch(`/api/tasks/${taskId}`);
+        const res = await apiFetch(`/api/tasks/${taskId}`);
         const t = await res.json();
         setBusy(true, t.progress, t.stage);
         if (t.status === "done") return t.result;
@@ -652,7 +707,7 @@
       if (!state.jobId || state.busy) return;
       setBusy(true, 5, "正在提交一键解说任务...");
       try {
-        const res = await fetch("/api/oneclick", {
+        const res = await apiFetch("/api/oneclick", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -685,7 +740,7 @@
       if (!state.jobId || state.busy) return;
       setBusy(true, 5, "正在提交视频分析任务...");
       try {
-        const res = await fetch("/api/analyze", {
+        const res = await apiFetch("/api/analyze", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -714,7 +769,7 @@
       syncSegmentsFromDOM();
       setBusy(true, 5, "正在按修改后的台词重新配音合成...");
       try {
-        const res = await fetch("/api/render", {
+        const res = await apiFetch("/api/render", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -757,7 +812,7 @@
         const div = document.createElement("div");
         div.className = "frame-chip";
         const img = document.createElement("img");
-        img.src = f.url;
+        img.src = withToken(f.url);
         const sp = document.createElement("span");
         sp.textContent = `${f.time.toFixed(1)}s`;
         div.append(img, sp);
@@ -778,9 +833,9 @@
       $("btnViewFinal").disabled = false;
       showVideo(state.finalUrl, "final");
 
-      $("dlMp4").href = data.final_url + "&download=1";
-      $("dlMp3").href = data.audio_url + "&download=1";
-      $("dlSrt").href = data.srt_url + "&download=1";
+      $("dlMp4").href = withToken(data.final_url + "&download=1");
+      $("dlMp3").href = withToken(data.audio_url + "&download=1");
+      $("dlSrt").href = withToken(data.srt_url + "&download=1");
       ["dlMp4", "dlMp3", "dlSrt"].forEach((id) => $(id).classList.remove("disabled"));
 
       if (data.warnings && data.warnings.length) {
@@ -923,7 +978,7 @@
       $("stageEmpty").hidden = true;
       const vp = $("videoPlayer");
       vp.hidden = false;
-      vp.src = url;
+      vp.src = withToken(url);
       $("btnViewSource").classList.toggle("active", kind === "source");
       $("btnViewFinal").classList.toggle("active", kind === "final");
     }
@@ -978,7 +1033,7 @@
     async function refreshHistoryList() {
       const box = $("histList");
       box.textContent = "正在加载...";
-      const res = await fetch("/api/jobs");
+      const res = await apiFetch("/api/jobs");
       const data = await res.json();
       if (!data.jobs.length) {
         box.innerHTML = `<span style="color:var(--muted);font-size:13px;">暂无历史任务记录</span>`;
@@ -990,7 +1045,7 @@
         item.className = "hist-item";
 
         const img = document.createElement("img");
-        if (j.thumb_url) img.src = j.thumb_url;
+        if (j.thumb_url) img.src = withToken(j.thumb_url);
 
         const infoDiv = document.createElement("div");
         const titleDiv = document.createElement("div");
@@ -1014,7 +1069,7 @@
         btnRm.className = "btn-del";
         btnRm.textContent = "删除";
         btnRm.onclick = async () => {
-          await fetch(`/api/jobs/${j.job_id}`, { method: "DELETE" });
+          await apiFetch(`/api/jobs/${j.job_id}`, { method: "DELETE" });
           await refreshHistoryList();
         };
 
@@ -1025,7 +1080,7 @@
     }
 
     async function loadHistoryJob(jobId) {
-      const res = await fetch(`/api/jobs/${jobId}`);
+      const res = await apiFetch(`/api/jobs/${jobId}`);
       if (!res.ok) return alert("加载任务失败");
       const d = await res.json();
       state.jobId = d.job_id;
@@ -1060,9 +1115,9 @@
       if (d.has_final) {
         $("btnViewFinal").disabled = false;
         showVideo(d.final_url, "final");
-        $("dlMp4").href = d.final_url + "&download=1";
-        $("dlMp3").href = d.audio_url + "&download=1";
-        $("dlSrt").href = d.srt_url + "&download=1";
+        $("dlMp4").href = withToken(d.final_url + "&download=1");
+        $("dlMp3").href = withToken(d.audio_url + "&download=1");
+        $("dlSrt").href = withToken(d.srt_url + "&download=1");
         ["dlMp4", "dlMp3", "dlSrt"].forEach((id) => $(id).classList.remove("disabled"));
       } else {
         $("btnViewFinal").disabled = true;
@@ -1071,6 +1126,22 @@
       }
       $("historyModal").classList.remove("show");
     }
+
+    // 口令解锁按钮事件
+    $("btnVerifyToken").onclick = async () => {
+      const tk = $("inputAccessToken").value.trim();
+      $("authErrMsg").textContent = "";
+      const res = await fetch("/api/auth/check", {
+        headers: { "X-Studio-Token": tk },
+      });
+      if (!res.ok) {
+        $("authErrMsg").textContent = "口令错误，请重试";
+        return;
+      }
+      state.accessToken = tk;
+      localStorage.setItem("studio_access_token", tk);
+      $("authModal").classList.remove("show");
+    };
 
     init();
   </script>

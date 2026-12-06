@@ -44,6 +44,18 @@ uv run uvicorn app:app --host 127.0.0.1 --port 8765
 
 启动后在浏览器访问 `http://127.0.0.1:8765` 即可使用。
 
+## 公网部署（0 元 + Cloudflare Tunnel 绑自己域名）
+
+如果希望在电脑开机时通过自己的域名在手机或外部访问：
+
+1. 安装 Cloudflare 客户端：`winget install --id Cloudflare.cloudflared -e`
+2. 一键开启保护口令 + 穿透：
+   ```powershell
+   .\start_tunnel.ps1
+   ```
+   - 设置 `STUDIO_ACCESS_TOKEN` 环境变量后，网页会自动弹出访问口令校验框，防止他人盗刷 `GEMINI_API_KEY`。
+   - 设置 `CF_TUNNEL_TOKEN` 环境变量后（在 Cloudflare Zero Trust 控制台创建 Tunnel 获取），运行 `.\start_tunnel.ps1` 即可直接绑定到你的固定域名；未设置时则默认生成临时 `trycloudflare.com` 体验链接。
+
 ## 目录结构
 
 ```text

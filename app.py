@@ -1,5 +1,6 @@
 """AI 视频自动解说商用工作台 FastAPI 服务端。"""
 import asyncio
+import hmac
 import json
 import os
 import shutil
@@ -9,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import edge_tts
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from engine.audio_sync import VOICE_CATALOG, compose_final_video, render_aligned_narration
@@ -29,6 +30,30 @@ app = FastAPI(title="Milo AI 视频解说工作台", version="2.0.0")
 
 # 内存任务状态表（记录各后台任务的进度、步骤提示和结果）
 TASKS: dict[str, dict[str, Any]] = {}
+
+# 公网访问安全配置（不设 STUDIO_ACCESS_TOKEN 时本地免密；挂 Cloudflare 公网时建议设置）
+MAX_UPLOAD_MB = max(10, int(os.environ.get("STUDIO_MAX_UPLOAD_MB", "250")))
+PIPELINE_SEM = asyncio.Semaphore(2)
+
+
+def _get_access_token() -> str:
+    return os.environ.get("STUDIO_ACCESS_TOKEN", "").strip()
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    """若配置了 STUDIO_ACCESS_TOKEN，则对 /api/*（除 /api/config）强制校验口令。"""
+    expected = _get_access_token()
+    path = request.url.path
+    if expected and path.startswith("/api/") and path != "/api/config":
+        provided = (
+            request.headers.get("x-studio-token")
+            or request.query_params.get("token")
+            or ""
+        ).strip()
+        if not hmac.compare_digest(provided, expected):
+            return JSONResponse(status_code=401, content={"detail": "访问口令无效或未输入"})
+    return await call_next(request)
 
 
 class SegmentItem(BaseModel):
@@ -126,7 +151,15 @@ async def get_config():
         "styles": STYLE_CATALOG,
         "has_env_key": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "default_model": os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+        "auth_required": bool(_get_access_token()),
+        "max_upload_mb": MAX_UPLOAD_MB,
     }
+
+
+@app.get("/api/auth/check")
+async def check_auth():
+    """校验当前请求携带的访问口令是否有效。"""
+    return {"ok": True}
 
 
 @app.post("/api/upload")
@@ -142,9 +175,18 @@ async def upload_video(file: UploadFile = File(...)):
     job_dir.mkdir(parents=True, exist_ok=True)
     src_path = job_dir / f"source{ext}"
 
-    with src_path.open("wb") as f:
-        while chunk := await file.read(1024 * 1024):
-            f.write(chunk)
+    max_bytes = MAX_UPLOAD_MB * 1024 * 1024
+    written = 0
+    try:
+        with src_path.open("wb") as f:
+            while chunk := await file.read(1024 * 1024):
+                written += len(chunk)
+                if written > max_bytes:
+                    raise HTTPException(status_code=413, detail=f"文件超过限制（最大 {MAX_UPLOAD_MB} MB）")
+                f.write(chunk)
+    except HTTPException:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
 
     try:
         info = await asyncio.to_thread(probe_video, str(src_path))
@@ -362,7 +404,9 @@ async def start_analyze(req: AnalyzeRequest):
 
     async def runner():
         try:
-            res = await _run_analyze_pipeline(task_id, req)
+            _set_task(task_id, "running", 3, "等待处理队列...")
+            async with PIPELINE_SEM:
+                res = await _run_analyze_pipeline(task_id, req)
             _set_task(task_id, "done", 100, "分镜解说脚本已生成", result=res)
         except Exception as e:
             traceback.print_exc()
@@ -381,16 +425,18 @@ async def start_render(req: RenderRequest):
 
     async def runner():
         try:
+            _set_task(task_id, "running", 5, "等待处理队列...")
             segs = [s.model_dump() for s in req.segments]
-            res = await _run_render_pipeline(
-                task_id,
-                req.job_id,
-                segs,
-                req.voice,
-                req.rate_pct,
-                req.bgm_volume,
-                req.burn_subtitles,
-            )
+            async with PIPELINE_SEM:
+                res = await _run_render_pipeline(
+                    task_id,
+                    req.job_id,
+                    segs,
+                    req.voice,
+                    req.rate_pct,
+                    req.bgm_volume,
+                    req.burn_subtitles,
+                )
             _set_task(task_id, "done", 100, "成片合成完成", result=res)
         except Exception as e:
             traceback.print_exc()
@@ -409,6 +455,7 @@ async def start_oneclick(req: OneClickRequest):
 
     async def runner():
         try:
+            _set_task(task_id, "running", 3, "等待处理队列...")
             analyze_req = AnalyzeRequest(
                 job_id=req.job_id,
                 mode=req.mode,
@@ -417,18 +464,19 @@ async def start_oneclick(req: OneClickRequest):
                 api_key=req.api_key,
                 model=req.model,
             )
-            analyze_res = await _run_analyze_pipeline(task_id, analyze_req, update_progress_base=0, span=55)
-            render_res = await _run_render_pipeline(
-                task_id,
-                req.job_id,
-                analyze_res["storyboard"]["segments"],
-                req.voice,
-                req.rate_pct,
-                req.bgm_volume,
-                req.burn_subtitles,
-                update_progress_base=55,
-                span=45,
-            )
+            async with PIPELINE_SEM:
+                analyze_res = await _run_analyze_pipeline(task_id, analyze_req, update_progress_base=0, span=55)
+                render_res = await _run_render_pipeline(
+                    task_id,
+                    req.job_id,
+                    analyze_res["storyboard"]["segments"],
+                    req.voice,
+                    req.rate_pct,
+                    req.bgm_volume,
+                    req.burn_subtitles,
+                    update_progress_base=55,
+                    span=45,
+                )
             _set_task(
                 task_id,
                 "done",
