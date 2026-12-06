@@ -1,8 +1,44 @@
 """视频信息探测、智能高能片段选取、抽帧与切片工具。"""
+import functools
 import json
 import os
 import subprocess
 import cv2
+
+
+@functools.lru_cache(maxsize=1)
+def detect_h264_encoder() -> str:
+    """探测本机真实可用的最快 H.264 编码器（NVIDIA/Intel/AMD 硬件优先，失败回退 libx264）。"""
+    candidates = [
+        ("h264_nvenc", ["-preset", "p4"]),
+        ("h264_qsv", ["-preset", "veryfast"]),
+        ("h264_amf", ["-quality", "speed"]),
+    ]
+    for enc, extra in candidates:
+        cmd = [
+            "ffmpeg", "-y", "-nostdin", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+            "-frames:v", "1", "-c:v", enc, *extra, "-f", "null", "-",
+        ]
+        try:
+            res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+            if res.returncode == 0:
+                return enc
+        except Exception:
+            continue
+    return "libx264"
+
+
+def get_h264_encoder_args(force_cpu: bool = False) -> list[str]:
+    """返回选定 H.264 编码器对应的 FFmpeg 高质量快速压制参数。"""
+    enc = "libx264" if force_cpu else detect_h264_encoder()
+    if enc == "h264_nvenc":
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", "-pix_fmt", "yuv420p"]
+    if enc == "h264_qsv":
+        return ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "22", "-pix_fmt", "yuv420p"]
+    if enc == "h264_amf":
+        return ["-c:v", "h264_amf", "-quality", "speed", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
 
 
 def probe_video(video_path: str) -> dict:
@@ -240,18 +276,17 @@ def extract_frames(
 
 
 def cut_clip(src_path: str, dst_path: str, start: float, end: float) -> None:
-    """精确切片到目标路径（统一转为标准 h264/aac MP4 便于后续合成与浏览器播放）。"""
-    cmd = [
+    """精确切片到目标路径（自动利用硬件加速转为标准 h264/aac MP4）。"""
+    base_cmd = [
         "ffmpeg", "-y", "-nostdin", "-v", "error",
         "-ss", f"{start:.3f}",
         "-to", f"{end:.3f}",
         "-i", src_path,
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "20",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        dst_path,
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
     ]
-    subprocess.run(cmd, stdin=subprocess.DEVNULL, timeout=180, check=True)
+    tail_args = ["-c:a", "aac", "-b:a", "192k", dst_path]
+    try:
+        subprocess.run([*base_cmd, *get_h264_encoder_args(), *tail_args], stdin=subprocess.DEVNULL, timeout=180, check=True)
+    except subprocess.CalledProcessError:
+        # 硬件编码遇到冷门色彩空间失败时，自动降级到 CPU libx264 保证成功
+        subprocess.run([*base_cmd, *get_h264_encoder_args(force_cpu=True), *tail_args], stdin=subprocess.DEVNULL, timeout=180, check=True)

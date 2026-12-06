@@ -1,10 +1,14 @@
 """商用级分段配音、音画严格同步、混音与字幕烧录引擎。"""
 import asyncio
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import edge_tts
+
+from engine.video_utils import get_h264_encoder_args
 
 # 精选商用中文配音音色库
 VOICE_CATALOG = [
@@ -170,6 +174,61 @@ def write_srt(aligned_segments: list[dict], srt_path: str) -> None:
         f.write("\n".join(lines))
 
 
+async def _synthesize_cached(text: str, voice: str, rate_pct: int, tts_dir: str, raw_mp3: str) -> None:
+    """按音色、语速与文本哈希缓存单句 TTS，局部改词重合成时未改句直接命中。"""
+    key = hashlib.md5(f"{voice}|{rate_pct}|{text}".encode("utf-8")).hexdigest()[:16]
+    cache_mp3 = os.path.join(tts_dir, f"cache_{key}.mp3")
+    if os.path.exists(cache_mp3) and os.path.getsize(cache_mp3) > 0:
+        shutil.copyfile(cache_mp3, raw_mp3)
+        return
+    await _synthesize_one(text, voice, rate_pct, cache_mp3)
+    shutil.copyfile(cache_mp3, raw_mp3)
+
+
+async def _process_one_segment(
+    idx: int,
+    seg: dict,
+    slot_dur: float,
+    clip_duration: float,
+    tts_dir: str,
+    voice: str,
+    rate_pct: int,
+    sem: asyncio.Semaphore,
+) -> tuple[dict, str | None]:
+    """在并发信号量保护下完成单句合成、原生语速适配与窗口校准。"""
+    async with sem:
+        st = seg["start"]
+        raw_mp3 = os.path.join(tts_dir, f"raw_{idx:02d}.mp3")
+        aligned_wav = os.path.join(tts_dir, f"aligned_{idx:02d}.wav")
+
+        await _synthesize_cached(seg["text"], voice, rate_pct, tts_dir, raw_mp3)
+        raw_dur = await asyncio.to_thread(probe_audio_duration, raw_mp3)
+
+        # 若超出画面窗口超过 5%，优先通过 TTS 原生语速重配（比后期音频拉伸更自然）
+        if raw_dur > slot_dur * 1.05:
+            base_speed = max(0.7, 1.0 + rate_pct / 100.0)
+            needed_speed = base_speed * (raw_dur / max(slot_dur, 0.35)) * 1.02
+            native_rate = min(45, max(rate_pct + 5, int(round((needed_speed - 1.0) * 100))))
+            if native_rate > rate_pct:
+                await _synthesize_cached(seg["text"], voice, native_rate, tts_dir, raw_mp3)
+                raw_dur = await asyncio.to_thread(probe_audio_duration, raw_mp3)
+
+        actual_dur, trimmed = await asyncio.to_thread(_adjust_audio_to_slot, raw_mp3, aligned_wav, raw_dur, slot_dur)
+        warn = f"第 {idx + 1} 句台词较长，已自动加速并微调至 {slot_dur:.1f}s" if trimmed else None
+
+        return {
+            "index": idx,
+            "wav": aligned_wav,
+            "text": seg["text"],
+            "actual_start": round(st, 3),
+            "actual_end": round(min(clip_duration, st + actual_dur), 3),
+            "raw_dur": round(raw_dur, 2),
+            "aligned_dur": round(actual_dur, 2),
+            "slot_dur": round(slot_dur, 2),
+            "trimmed": trimmed,
+        }, warn
+
+
 async def render_aligned_narration(
     segments: list[dict],
     clip_duration: float,
@@ -177,7 +236,7 @@ async def render_aligned_narration(
     voice: str,
     rate_pct: int,
 ) -> dict:
-    """分段合成语音并严格对齐到视频时间轴，输出 narration.mp3 与 subtitles.srt。"""
+    """并发分段合成语音并严格对齐到视频时间轴，输出 narration.mp3 与 subtitles.srt。"""
     tts_dir = os.path.join(job_dir, "tts_parts")
     os.makedirs(tts_dir, exist_ok=True)
 
@@ -194,45 +253,18 @@ async def render_aligned_narration(
     if not valid_segs:
         raise ValueError("没有可合成的有效台词内容")
 
-    aligned = []
-    warnings = []
-
+    sem = asyncio.Semaphore(4)
+    tasks = []
     for i, seg in enumerate(valid_segs):
         st = seg["start"]
         # 允许使用到下一句开播前 0.12 秒为止，最大化自然口播空间
         next_st = valid_segs[i + 1]["start"] - 0.12 if i + 1 < len(valid_segs) else clip_duration
         slot_dur = max(0.5, min(clip_duration - st, max(seg["end"] - st, next_st - st)))
+        tasks.append(_process_one_segment(i, seg, slot_dur, clip_duration, tts_dir, voice, rate_pct, sem))
 
-        raw_mp3 = os.path.join(tts_dir, f"raw_{i:02d}.mp3")
-        aligned_wav = os.path.join(tts_dir, f"aligned_{i:02d}.wav")
-        await _synthesize_one(seg["text"], voice, rate_pct, raw_mp3)
-        raw_dur = await asyncio.to_thread(probe_audio_duration, raw_mp3)
-
-        # 若超出画面窗口超过 5%，优先通过 TTS 原生语速重配（比后期音频拉伸更自然）
-        if raw_dur > slot_dur * 1.05:
-            base_speed = max(0.7, 1.0 + rate_pct / 100.0)
-            needed_speed = base_speed * (raw_dur / max(slot_dur, 0.35)) * 1.02
-            native_rate = min(45, max(rate_pct + 5, int(round((needed_speed - 1.0) * 100))))
-            if native_rate > rate_pct:
-                await _synthesize_one(seg["text"], voice, native_rate, raw_mp3)
-                raw_dur = await asyncio.to_thread(probe_audio_duration, raw_mp3)
-
-        actual_dur, trimmed = await asyncio.to_thread(_adjust_audio_to_slot, raw_mp3, aligned_wav, raw_dur, slot_dur)
-
-        if trimmed:
-            warnings.append(f"第 {i + 1} 句台词较长，已自动加速并微调至 {slot_dur:.1f}s")
-
-        aligned.append({
-            "index": i,
-            "wav": aligned_wav,
-            "text": seg["text"],
-            "actual_start": round(st, 3),
-            "actual_end": round(min(clip_duration, st + actual_dur), 3),
-            "raw_dur": round(raw_dur, 2),
-            "aligned_dur": round(actual_dur, 2),
-            "slot_dur": round(slot_dur, 2),
-            "trimmed": trimmed,
-        })
+    results = await asyncio.gather(*tasks)
+    aligned = [r[0] for r in results]
+    warnings = [r[1] for r in results if r[1]]
 
     # 通过 adelay + amix 把所有句精确安放在对应毫秒刻度，输出严格等于 clip_duration 的解说音轨
     narration_mp3 = os.path.join(job_dir, "narration.mp3")
@@ -277,6 +309,74 @@ async def render_aligned_narration(
     }
 
 
+def _build_compose_cmd(
+    video_path: str,
+    narration_mp3: str,
+    srt_name: str,
+    out_mp4: str,
+    clip_duration: float,
+    has_audio: bool,
+    bgm_volume: float,
+    burn_subtitles: bool,
+    video_height: int,
+    video_codec: str,
+    force_cpu: bool = False,
+) -> list[str]:
+    """构建最终音画合成与字幕压制的 FFmpeg 命令。"""
+    cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error", "-i", video_path, "-i", narration_mp3]
+
+    # 音频混合逻辑：sidechaincompress 自动闪避 + alimiter 限幅防破音
+    if has_audio and bgm_volume > 0.01:
+        idle_vol = min(1.0, max(bgm_volume * 1.45, bgm_volume))
+        audio_filter = (
+            f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+            f"volume={idle_vol:.2f}[bgm_base];"
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+            f"volume=1.05,asplit=2[vo_sc][vo_mix];"
+            f"[bgm_base][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=80:release=400[bgm_ducked];"
+            f"[bgm_ducked][vo_mix]amix=inputs=2:duration=first:normalize=0,"
+            f"alimiter=limit=0.95,apad=whole_dur={clip_duration:.3f}[finala]"
+        )
+    else:
+        audio_filter = f"[1:a]alimiter=limit=0.95,apad=whole_dur={clip_duration:.3f}[finala]"
+
+    if burn_subtitles:
+        font_size = 15 if video_height >= 1000 else 17
+        style = (
+            f"FontName=Microsoft YaHei,FontSize={font_size},"
+            f"PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H70000000,"
+            f"BorderStyle=1,Outline=2,Shadow=1,MarginV=24,Alignment=2"
+        )
+        vf = f"[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,subtitles={srt_name}:force_style='{style}'[finalv]"
+        cmd.extend([
+            "-filter_complex", f"{vf};{audio_filter}",
+            "-map", "[finalv]",
+            "-map", "[finala]",
+            *get_h264_encoder_args(force_cpu=force_cpu),
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-t", f"{clip_duration:.3f}",
+            out_mp4,
+        ])
+    else:
+        v_codec_args = (
+            ["-c:v", "copy"]
+            if video_codec == "h264"
+            else get_h264_encoder_args(force_cpu=force_cpu)
+        )
+        cmd.extend([
+            "-filter_complex", audio_filter,
+            "-map", "0:v",
+            "-map", "[finala]",
+            *v_codec_args,
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-t", f"{clip_duration:.3f}",
+            out_mp4,
+        ])
+    return cmd
+
+
 def compose_final_video(
     video_path: str,
     narration_mp3: str,
@@ -289,66 +389,19 @@ def compose_final_video(
     video_height: int = 1280,
     video_codec: str = "h264",
 ) -> None:
-    """将画面、解说音频、自动闪避混音后的原声及可选烧录字幕合成为最终成片。"""
+    """将画面、解说音频、自动闪避混音后的原声及可选烧录字幕合成为最终成片（支持 GPU 加速与自动降级）。"""
     job_dir = os.path.dirname(os.path.abspath(srt_path))
     srt_name = os.path.basename(srt_path)
-
-    cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error", "-i", video_path, "-i", narration_mp3]
-
-    # 音频混合逻辑：使用 sidechaincompress 自动闪避，说话时原声自动压低，停顿时自然回升
-    if has_audio and bgm_volume > 0.01:
-        idle_vol = min(1.0, max(bgm_volume * 1.45, bgm_volume))
-        audio_filter = (
-            f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-            f"volume={idle_vol:.2f}[bgm_base];"
-            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-            f"volume=1.05,asplit=2[vo_sc][vo_mix];"
-            f"[bgm_base][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=80:release=400[bgm_ducked];"
-            f"[bgm_ducked][vo_mix]amix=inputs=2:duration=first:normalize=0,"
-            f"apad=whole_dur={clip_duration:.3f}[finala]"
+    cmd = _build_compose_cmd(
+        video_path, narration_mp3, srt_name, out_mp4, clip_duration,
+        has_audio, bgm_volume, burn_subtitles, video_height, video_codec, force_cpu=False,
+    )
+    try:
+        _run_cmd(cmd, cwd=job_dir, timeout=240)
+    except subprocess.CalledProcessError:
+        # 硬件编码器偶发不兼容时回退 CPU libx264 重试
+        fallback_cmd = _build_compose_cmd(
+            video_path, narration_mp3, srt_name, out_mp4, clip_duration,
+            has_audio, bgm_volume, burn_subtitles, video_height, video_codec, force_cpu=True,
         )
-    else:
-        audio_filter = f"[1:a]apad=whole_dur={clip_duration:.3f}[finala]"
-
-    if burn_subtitles:
-        # 商用清晰字幕样式：白字黑描边带微透明底衬，适应横竖屏
-        font_size = 15 if video_height >= 1000 else 17
-        style = (
-            f"FontName=Microsoft YaHei,FontSize={font_size},"
-            f"PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H70000000,"
-            f"BorderStyle=1,Outline=2,Shadow=1,MarginV=24,Alignment=2"
-        )
-        vf = f"[0:v]subtitles={srt_name}:force_style='{style}'[finalv]"
-        cmd.extend([
-            "-filter_complex", f"{vf};{audio_filter}",
-            "-map", "[finalv]",
-            "-map", "[finala]",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "20",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-t", f"{clip_duration:.3f}",
-            out_mp4,
-        ])
-    else:
-        # 非 H.264 源视频（如 HEVC）在关字幕时也转码为 H.264，保证浏览器兼容播放
-        v_codec_args = (
-            ["-c:v", "copy"]
-            if video_codec == "h264"
-            else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
-        )
-        cmd.extend([
-            "-filter_complex", audio_filter,
-            "-map", "0:v",
-            "-map", "[finala]",
-            *v_codec_args,
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-t", f"{clip_duration:.3f}",
-            out_mp4,
-        ])
-
-    # 在 job_dir 下运行以便 subtitles 滤镜直接使用相对路径 subtitles.srt
-    _run_cmd(cmd, cwd=job_dir, timeout=240)
+        _run_cmd(fallback_cmd, cwd=job_dir, timeout=240)

@@ -12,11 +12,19 @@ from typing import Any
 import edge_tts
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from engine.audio_sync import VOICE_CATALOG, compose_final_video, render_aligned_narration
 from engine.gemini_client import STYLE_CATALOG, generate_storyboard
-from engine.video_utils import create_thumbnail, cut_clip, detect_highlight, extract_frames, probe_video
+from engine.video_utils import (
+    create_thumbnail,
+    cut_clip,
+    detect_h264_encoder,
+    detect_highlight,
+    extract_frames,
+    probe_video,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 JOBS_DIR = BASE_DIR / "jobs"
@@ -27,6 +35,7 @@ JOBS_DIR.mkdir(parents=True, exist_ok=True)
 PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Milo AI 视频解说工作台", version="2.0.0")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # 内存任务状态表（记录各后台任务的进度、步骤提示和结果）
 TASKS: dict[str, dict[str, Any]] = {}
@@ -156,7 +165,8 @@ async def index():
 
 @app.get("/api/config")
 async def get_config():
-    """返回可用音色、解说风格与环境变量密钥状态。"""
+    """返回可用音色、解说风格、硬件编码器及密钥状态。"""
+    encoder = await asyncio.to_thread(detect_h264_encoder)
     return {
         "voices": VOICE_CATALOG,
         "styles": STYLE_CATALOG,
@@ -164,6 +174,7 @@ async def get_config():
         "default_model": os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
         "auth_required": bool(_get_access_token()),
         "max_upload_mb": MAX_UPLOAD_MB,
+        "encoder": encoder,
     }
 
 
@@ -298,7 +309,7 @@ async def voice_preview(req: VoicePreviewRequest):
     if not out_path.exists():
         sample_text = "欢迎使用 AI 智能视频解说工作台，现在为您试听当前配音音色效果。"
         comm = edge_tts.Communicate(text=sample_text, voice=req.voice, rate=f"{req.rate_pct:+d}%")
-        await comm.save(str(out_path))
+        await asyncio.wait_for(comm.save(str(out_path)), timeout=25.0)
     return {"audio_url": f"/api/previews/{fname}"}
 
 
@@ -471,100 +482,88 @@ async def _run_render_pipeline(
     }
 
 
-@app.post("/api/analyze")
-async def start_analyze(req: AnalyzeRequest):
-    """启动异步分镜台词生成任务。"""
-    _job_dir(req.job_id)
+def _spawn_job_task(job_id: str, init_stage: str, done_stage: str, fail_stage: str, work_coro_fn) -> str:
+    """统一创建后台队列任务并管理状态更新与历史任务淘汰。"""
+    _job_dir(job_id)
+    if len(TASKS) > 120:
+        finished_ids = [k for k, v in TASKS.items() if v.get("status") in ("done", "error")]
+        for k in finished_ids[:60]:
+            TASKS.pop(k, None)
+
     task_id = uuid.uuid4().hex[:12]
-    _set_task(task_id, "running", 2, "准备分析视频...")
+    _set_task(task_id, "running", 2, init_stage)
 
     async def runner():
         try:
             _set_task(task_id, "running", 3, "等待处理队列...")
             async with PIPELINE_SEM:
-                res = await _run_analyze_pipeline(task_id, req)
-            _set_task(task_id, "done", 100, "分镜解说脚本已生成", result=res)
+                res = await work_coro_fn(task_id)
+            _set_task(task_id, "done", 100, done_stage, result=res)
         except Exception as e:
             traceback.print_exc()
-            _set_task(task_id, "error", 0, "分析失败", error=str(e))
+            _set_task(task_id, "error", 0, fail_stage, error=str(e))
 
     asyncio.create_task(runner())
+    return task_id
+
+
+@app.post("/api/analyze")
+async def start_analyze(req: AnalyzeRequest):
+    """启动异步分镜台词生成任务。"""
+    task_id = _spawn_job_task(
+        req.job_id,
+        "准备分析视频...",
+        "分镜解说脚本已生成",
+        "分析失败",
+        lambda tid: _run_analyze_pipeline(tid, req),
+    )
     return {"task_id": task_id}
 
 
 @app.post("/api/render")
 async def start_render(req: RenderRequest):
     """基于当前可编辑的分镜台词重新配音合成成片。"""
-    _job_dir(req.job_id)
-    task_id = uuid.uuid4().hex[:12]
-    _set_task(task_id, "running", 5, "准备配音合成...")
-
-    async def runner():
-        try:
-            _set_task(task_id, "running", 5, "等待处理队列...")
-            segs = [s.model_dump() for s in req.segments]
-            async with PIPELINE_SEM:
-                res = await _run_render_pipeline(
-                    task_id,
-                    req.job_id,
-                    segs,
-                    req.voice,
-                    req.rate_pct,
-                    req.bgm_volume,
-                    req.burn_subtitles,
-                )
-            _set_task(task_id, "done", 100, "成片合成完成", result=res)
-        except Exception as e:
-            traceback.print_exc()
-            _set_task(task_id, "error", 0, "合成失败", error=str(e))
-
-    asyncio.create_task(runner())
+    segs = [s.model_dump() for s in req.segments]
+    task_id = _spawn_job_task(
+        req.job_id,
+        "准备配音合成...",
+        "成片合成完成",
+        "合成失败",
+        lambda tid: _run_render_pipeline(
+            tid, req.job_id, segs, req.voice, req.rate_pct, req.bgm_volume, req.burn_subtitles
+        ),
+    )
     return {"task_id": task_id}
 
 
 @app.post("/api/oneclick")
 async def start_oneclick(req: OneClickRequest):
     """一键全自动执行：分析生成分镜 + 配音对齐 + 字幕烧录合成。"""
-    _job_dir(req.job_id)
-    task_id = uuid.uuid4().hex[:12]
-    _set_task(task_id, "running", 2, "启动一键全自动解说流水线...")
+    analyze_req = AnalyzeRequest(
+        job_id=req.job_id,
+        mode=req.mode,
+        style_id=req.style_id,
+        custom_prompt=req.custom_prompt,
+        api_key=req.api_key,
+        model=req.model,
+    )
 
-    async def runner():
-        try:
-            _set_task(task_id, "running", 3, "等待处理队列...")
-            analyze_req = AnalyzeRequest(
-                job_id=req.job_id,
-                mode=req.mode,
-                style_id=req.style_id,
-                custom_prompt=req.custom_prompt,
-                api_key=req.api_key,
-                model=req.model,
-            )
-            async with PIPELINE_SEM:
-                analyze_res = await _run_analyze_pipeline(task_id, analyze_req, update_progress_base=0, span=55)
-                render_res = await _run_render_pipeline(
-                    task_id,
-                    req.job_id,
-                    analyze_res["storyboard"]["segments"],
-                    req.voice,
-                    req.rate_pct,
-                    req.bgm_volume,
-                    req.burn_subtitles,
-                    update_progress_base=55,
-                    span=45,
-                )
-            _set_task(
-                task_id,
-                "done",
-                100,
-                "一键出片完成",
-                result={"analyze": analyze_res, "render": render_res},
-            )
-        except Exception as e:
-            traceback.print_exc()
-            _set_task(task_id, "error", 0, "处理失败", error=str(e))
+    async def work(tid: str) -> dict:
+        analyze_res = await _run_analyze_pipeline(tid, analyze_req, update_progress_base=0, span=55)
+        render_res = await _run_render_pipeline(
+            tid,
+            req.job_id,
+            analyze_res["storyboard"]["segments"],
+            req.voice,
+            req.rate_pct,
+            req.bgm_volume,
+            req.burn_subtitles,
+            update_progress_base=55,
+            span=45,
+        )
+        return {"analyze": analyze_res, "render": render_res}
 
-    asyncio.create_task(runner())
+    task_id = _spawn_job_task(req.job_id, "启动一键全自动解说流水线...", "一键出片完成", "处理失败", work)
     return {"task_id": task_id}
 
 

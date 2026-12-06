@@ -1,4 +1,4 @@
-﻿# 一键启动智能视频解说工作台并自动打开浏览器
+# 一键启动智能视频解说工作台并自动打开浏览器
 Set-Location $PSScriptRoot
 
 if (-not $env:GEMINI_API_KEY) {
