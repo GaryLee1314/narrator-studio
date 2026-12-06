@@ -98,6 +98,17 @@ class VoicePreviewRequest(BaseModel):
     rate_pct: int = Field(default=10, ge=-30, le=50)
 
 
+class UploadInitRequest(BaseModel):
+    filename: str
+    size: int = Field(ge=1)
+
+
+class UploadCompleteRequest(BaseModel):
+    job_id: str
+    filename: str
+    total_chunks: int = Field(ge=1)
+
+
 def _job_dir(job_id: str) -> Path:
     """校验并获取合法的任务工作目录。"""
     if not job_id.isalnum():
@@ -162,13 +173,47 @@ async def check_auth():
     return {"ok": True}
 
 
+ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+
+
+def _validate_ext(orig_name: str) -> str:
+    ext = Path(orig_name).suffix.lower() or ".mp4"
+    if ext not in ALLOWED_VIDEO_EXTS:
+        raise HTTPException(status_code=400, detail=f"暂不支持该视频格式：{ext}")
+    return ext
+
+
+async def _finalize_uploaded_video(job_id: str, job_dir: Path, orig_name: str, src_path: Path) -> dict:
+    """探测视频元数据、生成缩略图并保存任务初始信息。"""
+    try:
+        info = await asyncio.to_thread(probe_video, str(src_path))
+        thumb_path = job_dir / "thumb.jpg"
+        await asyncio.to_thread(create_thumbnail, str(src_path), str(thumb_path), info["duration"])
+    except Exception as e:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=f"视频解析失败：{e}")
+
+    meta = {
+        "job_id": job_id,
+        "orig_name": orig_name,
+        "src_file": src_path.name,
+        "info": info,
+    }
+    _save_meta(job_dir, meta)
+    return {
+        "job_id": job_id,
+        "orig_name": orig_name,
+        "info": info,
+        "source_url": f"/api/jobs/{job_id}/file/{src_path.name}",
+        "thumb_url": f"/api/jobs/{job_id}/file/thumb.jpg",
+    }
+
+
 @app.post("/api/upload")
 async def upload_video(file: UploadFile = File(...)):
-    """接收上传的任意视频文件并解析其基础属性。"""
+    """接收上传的任意视频文件并解析其基础属性（适合小文件直传）。"""
     orig_name = file.filename or "video.mp4"
-    ext = Path(orig_name).suffix.lower() or ".mp4"
-    if ext not in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}:
-        raise HTTPException(status_code=400, detail=f"暂不支持该视频格式：{ext}")
+    ext = _validate_ext(orig_name)
 
     job_id = uuid.uuid4().hex[:12]
     job_dir = JOBS_DIR / job_id
@@ -188,29 +233,60 @@ async def upload_video(file: UploadFile = File(...)):
         shutil.rmtree(job_dir, ignore_errors=True)
         raise
 
+    return await _finalize_uploaded_video(job_id, job_dir, orig_name, src_path)
+
+
+@app.post("/api/upload/init")
+async def upload_init(req: UploadInitRequest):
+    """初始化分片上传任务（用于突破 Cloudflare 100MB 单请求限制）。"""
+    _validate_ext(req.filename)
+    if req.size > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"文件超过限制（最大 {MAX_UPLOAD_MB} MB）")
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = JOBS_DIR / job_id
+    (job_dir / "chunks").mkdir(parents=True, exist_ok=True)
+    return {"job_id": job_id}
+
+
+@app.post("/api/upload/chunk")
+async def upload_chunk(
+    job_id: str = Query(...),
+    index: int = Query(..., ge=0),
+    chunk: UploadFile = File(...),
+):
+    """接收单个分片数据块。"""
+    job_dir = _job_dir(job_id)
+    chunks_dir = job_dir / "chunks"
+    chunks_dir.mkdir(exist_ok=True)
+    part_path = chunks_dir / f"{index:05d}.part"
+    with part_path.open("wb") as f:
+        while buf := await chunk.read(1024 * 1024):
+            f.write(buf)
+    return {"ok": True, "index": index}
+
+
+@app.post("/api/upload/complete")
+async def upload_complete(req: UploadCompleteRequest):
+    """合并全部分片并完成视频解析。"""
+    job_dir = _job_dir(req.job_id)
+    ext = _validate_ext(req.filename)
+    chunks_dir = job_dir / "chunks"
+    src_path = job_dir / f"source{ext}"
+
     try:
-        info = await asyncio.to_thread(probe_video, str(src_path))
-        thumb_path = job_dir / "thumb.jpg"
-        await asyncio.to_thread(create_thumbnail, str(src_path), str(thumb_path), info["duration"])
-    except Exception as e:
+        with src_path.open("wb") as out_f:
+            for idx in range(req.total_chunks):
+                part = chunks_dir / f"{idx:05d}.part"
+                if not part.exists():
+                    raise HTTPException(status_code=400, detail=f"缺少分片 #{idx}")
+                with part.open("rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f)
+        shutil.rmtree(chunks_dir, ignore_errors=True)
+    except HTTPException:
         shutil.rmtree(job_dir, ignore_errors=True)
-        raise HTTPException(status_code=400, detail=f"视频解析失败：{e}")
+        raise
 
-    meta = {
-        "job_id": job_id,
-        "orig_name": orig_name,
-        "src_file": src_path.name,
-        "info": info,
-    }
-    _save_meta(job_dir, meta)
-
-    return {
-        "job_id": job_id,
-        "orig_name": orig_name,
-        "info": info,
-        "source_url": f"/api/jobs/{job_id}/file/{src_path.name}",
-        "thumb_url": f"/api/jobs/{job_id}/file/thumb.jpg",
-    }
+    return await _finalize_uploaded_video(req.job_id, job_dir, req.filename, src_path)
 
 
 @app.post("/api/voice-preview")

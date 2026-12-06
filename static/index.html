@@ -600,15 +600,85 @@
     };
     fileInput.onchange = () => { if (fileInput.files.length) uploadFile(fileInput.files[0]); };
 
+    async function parseJsonSafe(res) {
+      const txt = await res.text();
+      let data = null;
+      try {
+        data = JSON.parse(txt);
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        const msg = (data && data.detail)
+          ? data.detail
+          : `请求失败 HTTP ${res.status}${res.status === 413 ? "（超过单次请求体限制）" : res.status === 502 || res.status === 1033 ? "（隧道连接中断）" : ""}`;
+        throw new Error(msg);
+      }
+      if (!data) throw new Error("服务器返回格式异常，请稍后重试");
+      return data;
+    }
+
     async function uploadFile(file) {
       if (state.busy) return;
-      setBusy(true, 15, `正在上传并解析：${file.name}...`);
-      const fd = new FormData();
-      fd.append("file", file);
+      const CHUNK_SIZE = 4 * 1024 * 1024; // 4MB 分片，避开 Cloudflare 100MB 单请求上限
       try {
-        const res = await apiFetch("/api/upload", { method: "POST", body: fd });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "上传失败");
+        let data;
+        if (file.size <= CHUNK_SIZE * 2) {
+          setBusy(true, 15, `正在上传并解析：${file.name}...`);
+          const fd = new FormData();
+          fd.append("file", file);
+          const res = await apiFetch("/api/upload", { method: "POST", body: fd });
+          data = await parseJsonSafe(res);
+        } else {
+          const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+          const totalMB = (file.size / (1024 * 1024)).toFixed(1);
+          setBusy(true, 3, `正在准备分片上传：${file.name}（共 ${totalMB} MB）...`);
+
+          const initRes = await apiFetch("/api/upload/init", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filename: file.name, size: file.size }),
+          });
+          const initData = await parseJsonSafe(initRes);
+          const jobId = initData.job_id;
+
+          for (let i = 0; i < totalChunks; i++) {
+            const start = i * CHUNK_SIZE;
+            const end = Math.min(file.size, start + CHUNK_SIZE);
+            const blob = file.slice(start, end);
+            const uploadedMB = (end / (1024 * 1024)).toFixed(1);
+            const pct = Math.max(5, Math.min(90, Math.round(((i + 0.5) / totalChunks) * 85) + 5));
+            setBusy(true, pct, `正在分片上传 (${i + 1}/${totalChunks})：${uploadedMB} / ${totalMB} MB`);
+
+            let okChunk = false;
+            let lastErr = null;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                const fd = new FormData();
+                fd.append("chunk", blob, `part_${i}`);
+                const cRes = await apiFetch(`/api/upload/chunk?job_id=${encodeURIComponent(jobId)}&index=${i}`, {
+                  method: "POST",
+                  body: fd,
+                });
+                await parseJsonSafe(cRes);
+                okChunk = true;
+                break;
+              } catch (e) {
+                lastErr = e;
+                await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+              }
+            }
+            if (!okChunk) throw lastErr || new Error(`分片 ${i + 1} 上传失败`);
+          }
+
+          setBusy(true, 93, "分片已全部传完，正在合并并解析视频信息...");
+          const compRes = await apiFetch("/api/upload/complete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ job_id: jobId, filename: file.name, total_chunks: totalChunks }),
+          });
+          data = await parseJsonSafe(compRes);
+        }
 
         state.jobId = data.job_id;
         state.sourceUrl = data.source_url;
@@ -636,8 +706,9 @@
         $("btnAddSeg").disabled = true;
         $("btnReRender").disabled = true;
       } catch (err) {
-        alert(err.message);
+        alert("上传失败：" + err.message);
       } finally {
+        fileInput.value = "";
         setBusy(false);
       }
     }
