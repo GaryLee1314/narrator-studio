@@ -33,6 +33,7 @@ TASKS: dict[str, dict[str, Any]] = {}
 
 # 公网访问安全配置（不设 STUDIO_ACCESS_TOKEN 时本地免密；挂 Cloudflare 公网时建议设置）
 MAX_UPLOAD_MB = max(10, int(os.environ.get("STUDIO_MAX_UPLOAD_MB", "250")))
+ALLOW_SERVER_KEY = os.environ.get("STUDIO_ALLOW_SERVER_KEY", "").strip().lower() in ("1", "true", "yes")
 PIPELINE_SEM = asyncio.Semaphore(2)
 
 
@@ -157,10 +158,11 @@ async def index():
 @app.get("/api/config")
 async def get_config():
     """返回可用音色、解说风格与环境变量密钥状态。"""
+    has_srv_key = bool(ALLOW_SERVER_KEY and os.environ.get("GEMINI_API_KEY", "").strip())
     return {
         "voices": VOICE_CATALOG,
         "styles": STYLE_CATALOG,
-        "has_env_key": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+        "has_env_key": has_srv_key,
         "default_model": os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
         "auth_required": bool(_get_access_token()),
         "max_upload_mb": MAX_UPLOAD_MB,
@@ -363,6 +365,7 @@ async def _run_analyze_pipeline(task_id: str, req: AnalyzeRequest, update_progre
         is_static,
         req.api_key,
         req.model,
+        ALLOW_SERVER_KEY,
     )
 
     meta["work_clip"] = work_clip.name

@@ -226,11 +226,13 @@ def generate_storyboard(
     is_static: bool = False,
     api_key: str = "",
     model: str = "gemini-2.5-flash",
+    allow_env_key: bool = False,
 ) -> dict:
     """将时间轴关键帧发送给 Gemini；长视频自动按 40 秒分段生成后合并。"""
-    key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+    env_key = os.environ.get("GEMINI_API_KEY", "").strip() if allow_env_key else ""
+    key = api_key.strip() or env_key
     if not key:
-        raise ValueError("缺少 GEMINI_API_KEY，请在环境变量或界面设置中填写 API Key")
+        raise ValueError("请先在网页右上角填写你自己的 Gemini API Key（可在 aistudio.google.com/apikey 免费申请）")
 
     role_prompt = _get_style_prompt(style_id, custom_prompt)
 
