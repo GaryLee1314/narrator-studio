@@ -3,98 +3,92 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Milo AI 视频解说工作台 · 商用版</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%233b82f6'/><text x='50%25' y='55%25' text-anchor='middle' dominant-baseline='middle' fill='white' font-family='sans-serif' font-size='14' font-weight='bold'>AI</text></svg>" />
-  <link rel="stylesheet" href="/static/style.css?v=2" />
+  <title>Narrator Studio · AI 视频解说工作台</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%234f7cff'/><text x='50%25' y='55%25' text-anchor='middle' dominant-baseline='middle' fill='white' font-family='sans-serif' font-size='14' font-weight='bold'>AI</text></svg>" />
+  <link rel="stylesheet" href="/static/style.css?v=3" />
 </head>
 <body>
   <header>
     <div class="brand">
       <div class="brand-logo">AI</div>
-      <span>智能视频解说工作台</span>
-      <span class="brand-tag">音画对齐 · 自动字幕 · 多风格配音</span>
+      <span>Narrator Studio</span>
       <span class="brand-tag hw" id="encoderTag" hidden></span>
     </div>
     <div class="header-right">
       <button class="key-pill" id="btnOpenHistory" type="button">
-        <span>历史任务 / 清理</span>
+        <span>历史任务</span>
       </button>
       <button class="key-pill" id="btnOpenSettings" type="button">
         <span class="dot-status" id="keyDot"></span>
-        <span id="keyStatusText">正在检测 API Key...</span>
+        <span id="keyStatusText">检测中...</span>
       </button>
     </div>
   </header>
 
   <main class="workspace">
-    <!-- 左栏：上传与参数配置 -->
+    <!-- 左栏：紧凑一屏控制台 -->
     <section class="left-col">
       <div class="card">
-        <div class="sec-title"><span>1. 上传任意视频素材</span><span style="font-weight:400;color:var(--muted);font-size:11px;">MP4 / MOV / MKV / WebM</span></div>
+        <div class="sec-title"><span>1. 素材导入</span><span class="sec-sub">MP4 / MOV / MKV</span></div>
         <div class="dropzone" id="dropzone">
           <div class="dropzone-icon">🎬</div>
-          <p>点击或拖拽视频文件到这里</p>
-          <span>支持横屏 / 竖屏 / 静止或高动态任意视频</span>
+          <p>点击或拖拽视频文件</p>
+          <span>横竖屏 · 动静视频通用</span>
           <input type="file" id="fileInput" accept="video/*,.mp4,.mov,.mkv,.avi,.webm" hidden />
         </div>
         <div class="file-meta" id="fileMeta">
-          <div class="meta-row"><span>文件名称</span><strong id="metaName">-</strong></div>
-          <div class="meta-row"><span>视频规格</span><span id="metaSpec">-</span></div>
-          <div class="meta-row"><span>原片音轨</span><span id="metaAudio">-</span></div>
+          <div class="meta-row"><span>文件</span><strong id="metaName">-</strong></div>
+          <div class="meta-row"><span>规格</span><span id="metaSpec">-</span></div>
+          <div class="meta-row"><span>音轨</span><span id="metaAudio">-</span></div>
         </div>
       </div>
 
       <div class="card">
-        <div class="sec-title"><span>2. 解说模式与文案风格</span></div>
+        <div class="sec-title"><span>2. 解说风格</span></div>
         <div class="seg-tabs" id="modeTabs">
-          <button type="button" class="seg-tab active" data-mode="full">整片完整解说</button>
-          <button type="button" class="seg-tab" data-mode="highlight">高能片段精剪</button>
-        </div>
-        <div style="font-size:11.5px;color:var(--muted);margin-top:7px;" id="modeHint">
-          按视频完整时长拆分多段分镜，从头到尾完整解说。
+          <button type="button" class="seg-tab active" data-mode="full">整片解说</button>
+          <button type="button" class="seg-tab" data-mode="highlight">高能精剪</button>
         </div>
 
-        <label class="field-label">选择解说风格</label>
+        <label class="field-label">文案风格（悬停看说明）</label>
         <div class="style-grid" id="styleGrid"></div>
 
-        <label class="field-label">补充设定 / 自定义要求（选填）</label>
-        <textarea id="customPrompt" rows="2" placeholder="例如：主角是一只叫豆包的柯基；或者用第一人称产品测评口吻..."></textarea>
+        <label class="field-label">补充要求（选填）</label>
+        <input type="text" id="customPrompt" placeholder="如：主角叫豆包 / 第一人称测评口吻..." />
       </div>
 
       <div class="card">
-        <div class="sec-title"><span>3. 配音音色、混音与字幕</span></div>
-        <label class="field-label" style="margin-top:0;">配音音色</label>
+        <div class="sec-title"><span>3. 配音与输出</span></div>
         <div class="voice-row">
           <select id="voiceSelect"></select>
           <button type="button" class="btn-ghost" id="btnPreviewVoice">试听</button>
         </div>
         <audio id="previewAudio" hidden></audio>
 
-        <label class="field-label">配音语速</label>
-        <div class="slider-wrap">
-          <input type="range" id="rateRange" min="-20" max="35" step="5" value="10" />
-          <span class="slider-val" id="rateVal">+10%</span>
-        </div>
-
-        <label class="field-label">原视频背景音量保留（说话自动闪避压低）</label>
-        <div class="slider-wrap">
-          <input type="range" id="bgmRange" min="0" max="60" step="2" value="18" />
-          <span class="slider-val" id="bgmVal">18%</span>
+        <div class="sliders-pair">
+          <div class="slider-box">
+            <label>语速 <span id="rateVal">+10%</span></label>
+            <input type="range" id="rateRange" min="-20" max="35" step="5" value="10" />
+          </div>
+          <div class="slider-box">
+            <label>原声保留 <span id="bgmVal">18%</span></label>
+            <input type="range" id="bgmRange" min="0" max="60" step="2" value="18" />
+          </div>
         </div>
 
         <div class="switch-row">
-          <span>自动烧录同步中文字幕（并导出 SRT）</span>
+          <span>烧录中文字幕</span>
           <input type="checkbox" id="burnSubCheck" checked />
         </div>
 
         <div class="action-stack">
-          <button type="button" class="btn-primary" id="btnOneClick" disabled>一键 AI 生成解说成片</button>
-          <button type="button" class="btn-secondary" id="btnAnalyzeOnly" disabled>仅生成分镜台词（先编辑再合成）</button>
+          <button type="button" class="btn-primary" id="btnOneClick" disabled>一键生成解说成片</button>
+          <button type="button" class="btn-secondary" id="btnAnalyzeOnly" disabled>先生成分镜台词</button>
         </div>
       </div>
     </section>
 
-    <!-- 右栏：监视器、关键帧、分镜时间轴编辑 -->
+    <!-- 右栏：预览监视器 + 抽帧轨道 + 分镜时间轴 -->
     <section class="right-col">
       <div class="progress-banner" id="progressBanner">
         <div class="prog-top">
@@ -107,68 +101,64 @@
       <div class="card">
         <div class="player-header">
           <div class="view-switch">
-            <button type="button" class="pill-btn active" id="btnViewSource" disabled>原片预览</button>
-            <button type="button" class="pill-btn" id="btnViewFinal" disabled>成片效果（含配音字幕）</button>
+            <button type="button" class="pill-btn active" id="btnViewSource" disabled>原片</button>
+            <button type="button" class="pill-btn" id="btnViewFinal" disabled>成片效果</button>
           </div>
           <div class="export-group">
-            <a class="btn-dl disabled" id="dlMp4" href="#" download>下载成片 MP4</a>
-            <a class="btn-dl disabled" id="dlMp3" href="#" download>下载配音 MP3</a>
-            <a class="btn-dl disabled" id="dlSrt" href="#" download>下载字幕 SRT</a>
+            <a class="btn-dl disabled" id="dlMp4" href="#" download>下载 MP4</a>
+            <a class="btn-dl disabled" id="dlMp3" href="#" download>音频 MP3</a>
+            <a class="btn-dl disabled" id="dlSrt" href="#" download>字幕 SRT</a>
           </div>
         </div>
         <div class="video-stage">
-          <div class="stage-empty" id="stageEmpty">
-            左侧上传任意视频后，即可在此预览原片与合成后的带解说成片<br />
-            <span style="font-size:12px;">支持音画严格对齐，彻底解决声音比画面长导致结尾卡顿的问题</span>
-          </div>
+          <div class="stage-empty" id="stageEmpty">上传视频后在此预览成片</div>
           <video id="videoPlayer" controls playsinline hidden></video>
         </div>
       </div>
 
       <div class="card">
         <div class="sec-title">
-          <span>AI 抽帧时间轴预览</span>
-          <span id="frameInfo" style="font-weight:400;color:var(--muted);font-size:12px;">生成脚本后显示关键画面</span>
+          <span>关键帧时间轴</span>
+          <span class="sec-sub" id="frameInfo">未抽帧</span>
         </div>
         <div class="frames-strip" id="framesStrip">
-          <span style="color:var(--muted);font-size:12.5px;">暂无抽帧数据</span>
+          <span class="sec-sub">生成脚本后显示关键帧缩略图</span>
         </div>
       </div>
 
       <div class="card">
         <div class="story-head">
           <div>
-            <div class="sec-title" style="margin-bottom:3px;"><span>分镜时间轴与台词编辑器（可改字秒级重合成）</span></div>
-            <div class="story-meta" id="storyMeta">上传视频并点击左侧按钮后，将在此生成每段对应画面的解说台词。</div>
+            <div class="sec-title" style="margin-bottom:2px;"><span>分镜台词编辑器</span></div>
+            <div class="story-meta" id="storyMeta">上传视频后在此查看与修改时间轴台词</div>
           </div>
           <button type="button" class="btn-ghost" id="btnAddSeg" disabled>+ 添加一句</button>
         </div>
         <div class="seg-list" id="segList"></div>
-        <div class="warn-list" id="warnList"></div>
         <div class="story-footer">
-          <span style="font-size:12px;color:var(--muted);">提示：修改上方任意台词、起止时间或切换左侧音色/字幕后，无需重新分析视频即可快速重合成。</span>
-          <button type="button" class="btn-primary" id="btnReRender" style="width:auto;padding:10px 22px;" disabled>基于当前台词重新配音合成</button>
+          <div class="warn-list" id="warnList"></div>
+          <button type="button" class="btn-primary" id="btnReRender" style="width:auto;padding:9px 20px;" disabled>重新配音合成</button>
         </div>
       </div>
     </section>
   </main>
 
-  <!-- API Key 与模型设置弹窗 -->
+  <!-- 模型与 API Key 设置弹窗 -->
   <div class="modal-mask" id="settingsModal">
     <div class="modal-box">
       <div class="sec-title" style="font-size:15px;"><span>模型与 API Key 设置</span></div>
       <p style="font-size:12.5px;color:var(--muted);line-height:1.55;">
-        系统已优先读取电脑环境变量 <code>GEMINI_API_KEY</code>。如需临时使用其他 Key 或切换模型，可在此填写（仅在当前浏览器会话生效）。
+        默认读取本机环境变量 <code>GEMINI_API_KEY</code>，也可在此临时覆盖或切换模型。
       </p>
-      <label class="field-label">自定义 GEMINI_API_KEY（留空则使用本机环境变量）</label>
+      <label class="field-label">自定义 GEMINI_API_KEY（留空使用环境变量）</label>
       <input type="password" id="inputApiKey" placeholder="AIza..." />
       <label class="field-label">Gemini 模型</label>
       <select id="selectModel">
-        <option value="gemini-2.5-flash">gemini-2.5-flash（默认 · 稳定可靠）</option>
-        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（高并发 · 轻量极速）</option>
-        <option value="gemini-3-flash-preview">gemini-3-flash-preview（Gemini 3 · 细节更强）</option>
-        <option value="gemini-3.6-flash">gemini-3.6-flash（Gemini 3.6 · 最新 Flash）</option>
-        <option value="gemini-2.5-pro">gemini-2.5-pro（深度理解 · 较慢）</option>
+        <option value="gemini-2.5-flash">gemini-2.5-flash（默认 · 稳定）</option>
+        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（高并发 · 极速）</option>
+        <option value="gemini-3-flash-preview">gemini-3-flash-preview（Gemini 3）</option>
+        <option value="gemini-3.6-flash">gemini-3.6-flash（Gemini 3.6）</option>
+        <option value="gemini-2.5-pro">gemini-2.5-pro（深度理解）</option>
       </select>
       <div class="modal-actions">
         <button type="button" class="btn-ghost" id="btnCloseModal">取消</button>
@@ -177,28 +167,23 @@
     </div>
   </div>
 
-  <!-- 访问口令解锁弹窗（开启 STUDIO_ACCESS_TOKEN 后显示） -->
+  <!-- 访问口令弹窗 -->
   <div class="modal-mask" id="authModal" style="z-index: 80;">
     <div class="modal-box" style="width: 400px;">
       <div class="sec-title" style="font-size:15px;"><span>访问口令验证</span></div>
-      <p style="font-size:12.5px;color:var(--muted);line-height:1.55;">
-        当前工作台已启用访问口令保护，请输入正确的口令后继续使用：
-      </p>
       <label class="field-label">访问口令</label>
-      <input type="password" id="inputAccessToken" placeholder="输入启动时设置的 STUDIO_ACCESS_TOKEN" />
+      <input type="password" id="inputAccessToken" placeholder="输入 STUDIO_ACCESS_TOKEN" />
       <div id="authErrMsg" style="font-size:12px;color:#f87171;margin-top:8px;min-height:16px;"></div>
       <div class="modal-actions">
-        <button type="button" class="btn-primary" id="btnVerifyToken" style="width:100%;">解锁工作台</button>
+        <button type="button" class="btn-primary" id="btnVerifyToken" style="width:100%;">解锁</button>
       </div>
     </div>
   </div>
 
-  <!-- 历史任务与空间清理弹窗 -->
+  <!-- 历史任务弹窗 -->
   <div class="modal-mask" id="historyModal">
-    <div class="modal-box" style="width: 580px;">
-      <div class="sec-title" style="font-size:15px;">
-        <span>历史任务记录（可恢复编辑或删除释放空间）</span>
-      </div>
+    <div class="modal-box" style="width: 560px;">
+      <div class="sec-title" style="font-size:15px;"><span>历史任务记录</span></div>
       <div class="hist-list" id="histList">正在加载...</div>
       <div class="modal-actions">
         <button type="button" class="btn-ghost" id="btnCloseHistory">关闭</button>
@@ -206,6 +191,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

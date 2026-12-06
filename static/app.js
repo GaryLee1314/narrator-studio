@@ -91,19 +91,17 @@ async function init() {
   updateKeyBadge();
   await verifySavedToken();
 
-  // 渲染风格列表
+  // 渲染风格胶囊（只显示精炼名称，详细说明通过原生 tooltip 悬停显示）
   const sg = $("styleGrid");
   sg.innerHTML = "";
   cfg.styles.forEach((st) => {
     const div = document.createElement("div");
     div.className = "style-item" + (st.id === state.styleId ? " active" : "");
+    div.title = st.desc || "";
     const nameEl = document.createElement("div");
     nameEl.className = "st-name";
-    nameEl.textContent = st.name;
-    const descEl = document.createElement("div");
-    descEl.className = "st-desc";
-    descEl.textContent = st.desc;
-    div.append(nameEl, descEl);
+    nameEl.textContent = st.name.replace(/风$|旁白$|解说$/, (m) => (st.name.length <= 5 ? m : ""));
+    div.append(nameEl);
     div.onclick = () => {
       state.styleId = st.id;
       sg.querySelectorAll(".style-item").forEach((el) => el.classList.remove("active"));
@@ -112,13 +110,14 @@ async function init() {
     sg.appendChild(div);
   });
 
-  // 渲染音色下拉框
+  // 渲染音色下拉框（保持精简）
   const vs = $("voiceSelect");
   vs.innerHTML = "";
   cfg.voices.forEach((v) => {
     const opt = document.createElement("option");
     opt.value = v.id;
-    opt.textContent = `${v.name} · ${v.desc}`;
+    opt.textContent = v.name;
+    opt.title = v.desc || "";
     vs.appendChild(opt);
   });
 }
@@ -230,10 +229,10 @@ async function uploadFile(file) {
     $("btnViewFinal").disabled = true;
     showVideo(state.sourceUrl, "source");
     resetDownloads();
-    $("framesStrip").innerHTML = `<span style="color:var(--muted);font-size:12.5px;">准备就绪，点击左侧按钮开始抽取关键帧并分析</span>`;
+    $("framesStrip").innerHTML = `<span class="sec-sub">就绪，点击左侧生成脚本</span>`;
     $("segList").innerHTML = "";
     $("warnList").textContent = "";
-    $("storyMeta").textContent = "视频已上传，点击「一键 AI 生成解说成片」或「仅生成分镜台词」。";
+    $("storyMeta").textContent = "视频已就绪，点击「一键生成解说成片」";
     $("btnOneClick").disabled = false;
     $("btnAnalyzeOnly").disabled = false;
     $("btnAddSeg").disabled = true;
@@ -252,10 +251,6 @@ $("modeTabs").querySelectorAll(".seg-tab").forEach((btn) => {
     state.mode = btn.dataset.mode;
     $("modeTabs").querySelectorAll(".seg-tab").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
-    $("modeHint").textContent =
-      state.mode === "full"
-        ? "按视频完整时长拆分多段分镜，从头到尾完整解说。"
-        : "自动检测动静并裁剪 15–40 秒最精彩高能片段（静止视频自动兜底不报错）。";
   };
 });
 
