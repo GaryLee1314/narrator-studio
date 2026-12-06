@@ -1,4 +1,4 @@
-﻿# 一键启动工作台并开启 Cloudflare Tunnel 公网穿透
+# 一键启动工作台并开启 Cloudflare Tunnel 公网穿透
 param(
     [string]$AccessToken = $env:STUDIO_ACCESS_TOKEN,
     [string]$TunnelToken = $env:CF_TUNNEL_TOKEN
@@ -44,10 +44,10 @@ try {
     }
     if ($TunnelToken) {
         Write-Host "正在使用 CF_TUNNEL_TOKEN 连接你的 Cloudflare 固定域名隧道..." -ForegroundColor Cyan
-        & $cfExe tunnel run --token $TunnelToken
+        & $cfExe tunnel --protocol http2 run --token $TunnelToken
     } else {
         Write-Host "未检测到 CF_TUNNEL_TOKEN，将为你启动临时免费测试隧道（按 Ctrl+C 停止）：" -ForegroundColor Cyan
-        & $cfExe tunnel --url http://127.0.0.1:8765
+        & $cfExe tunnel --protocol http2 --url http://127.0.0.1:8765
     }
 } finally {
     if ($serverProc -and -not $serverProc.HasExited) {
