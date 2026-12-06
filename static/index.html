@@ -437,9 +437,9 @@
     <div class="modal-box">
       <div class="sec-title" style="font-size:15px;"><span>模型与 API Key 设置</span></div>
       <p style="font-size:12.5px;color:var(--muted);line-height:1.55;">
-        请输入你自己的 Gemini API Key（免费申请：<a href="https://aistudio.google.com/apikey" target="_blank" style="color:#60a5fa;">aistudio.google.com/apikey</a>）。密钥仅保存在当前浏览器本地，不会泄露给他人。
+        系统已优先读取电脑环境变量 <code>GEMINI_API_KEY</code>。如需临时使用其他 Key 或切换模型，可在此填写（仅在当前浏览器会话生效）。
       </p>
-      <label class="field-label">你的 GEMINI_API_KEY</label>
+      <label class="field-label">自定义 GEMINI_API_KEY（留空则使用本机环境变量）</label>
       <input type="password" id="inputApiKey" placeholder="AIza..." />
       <label class="field-label">Gemini 模型</label>
       <select id="selectModel">
@@ -581,17 +581,10 @@
       const ok = Boolean(state.apiKey.trim() || state.hasEnvKey);
       $("keyDot").className = "dot-status" + (ok ? "" : " missing");
       $("keyStatusText").textContent = state.apiKey.trim()
-        ? `已填入你的 Key · ${state.model}`
+        ? `自定义 Key · ${state.model}`
         : state.hasEnvKey
-        ? `本地服务端 Key 已就绪 · ${state.model}`
-        : "请先填入你的 Gemini Key（点击设置）";
-    }
-
-    function ensureUserApiKey() {
-      if (state.apiKey.trim() || state.hasEnvKey) return true;
-      $("settingsModal").classList.add("show");
-      $("inputApiKey").focus();
-      return false;
+        ? `环境变量 Key 已就绪 · ${state.model}`
+        : "未检测到 API Key（点击配置）";
     }
 
     // 上传处理
@@ -793,7 +786,6 @@
     // 一键出片
     $("btnOneClick").onclick = async () => {
       if (!state.jobId || state.busy) return;
-      if (!ensureUserApiKey()) return;
       setBusy(true, 5, "正在提交一键解说任务...");
       try {
         const res = await apiFetch("/api/oneclick", {
@@ -827,7 +819,6 @@
     // 仅分析生成脚本
     $("btnAnalyzeOnly").onclick = async () => {
       if (!state.jobId || state.busy) return;
-      if (!ensureUserApiKey()) return;
       setBusy(true, 5, "正在提交视频分析任务...");
       try {
         const res = await apiFetch("/api/analyze", {
